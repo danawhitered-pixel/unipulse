@@ -15,7 +15,7 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# --- Принудительная высококонтрастная тёмная тема (независимо от темы браузера) ---
+# --- Принудительная высококонтрастная тёмная тема ---
 st.markdown("""
 <style>
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
@@ -23,13 +23,13 @@ st.markdown("""
     :root {
         --bg-base: #09090B;
         --bg-surface: #121216;
-        --bg-elevated: #18181D;
-        --border-subtle: rgba(255, 255, 255, 0.12);
-        --border-highlight: rgba(255, 255, 255, 0.22);
+        --bg-elevated: #1C1C22;
+        --border-subtle: rgba(255, 255, 255, 0.14);
+        --border-highlight: rgba(255, 255, 255, 0.24);
         --text-primary: #FAFAFA;
         --text-secondary: #D4D4D8;
         --text-muted: #A1A1AA;
-        --accent: #3B82F6;
+        --accent: #2563EB;
         --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
     }
 
@@ -40,7 +40,6 @@ st.markdown("""
         -webkit-font-smoothing: antialiased;
     }
 
-    /* Принудительный белый цвет для всех текстовых узлов Streamlit */
     .stApp p, .stApp span, .stApp label, .stApp div, .stApp h1, .stApp h2, .stApp h3 {
         color: var(--text-primary);
     }
@@ -56,7 +55,7 @@ st.markdown("""
         max-width: 1380px !important;
     }
 
-    /* Сайдбар — строго тёмный со светлым текстом */
+    /* Сайдбар */
     section[data-testid="stSidebar"], section[data-testid="stSidebar"] > div {
         background-color: #0D0D11 !important;
         border-right: 1px solid var(--border-subtle) !important;
@@ -68,16 +67,16 @@ st.markdown("""
         padding-top: 1.5rem !important;
     }
 
-    /* Виджет загрузки файла */
+    /* Загрузчик файлов */
     [data-testid="stFileUploader"] section {
         background-color: #141419 !important;
-        border: 1px dashed rgba(255, 255, 255, 0.25) !important;
+        border: 1px dashed rgba(255, 255, 255, 0.28) !important;
         border-radius: 10px !important;
     }
     [data-testid="stFileUploader"] button {
         background-color: #27272A !important;
         color: #FAFAFA !important;
-        border: 1px solid rgba(255, 255, 255, 0.18) !important;
+        border: 1px solid rgba(255, 255, 255, 0.2) !important;
     }
 
     /* Типографика шапки */
@@ -115,7 +114,7 @@ st.markdown("""
         line-height: 1.5;
     }
 
-    /* Экран входа */
+    /* Карточка входа */
     .auth-shell {
         background: linear-gradient(180deg, #15151A 0%, #101014 100%);
         border: 1px solid var(--border-subtle);
@@ -143,6 +142,92 @@ st.markdown("""
         font-size: 0.88rem;
         color: #A1A1AA !important;
         line-height: 1.5;
+    }
+
+    /* Поля ввода (все вложенные контейнеры Baseweb) */
+    [data-testid="stTextInput"] div[data-baseweb="input"],
+    [data-testid="stTextInput"] div[data-baseweb="base-input"],
+    div[data-baseweb="select"] > div {
+        background-color: #141419 !important;
+        border-color: rgba(255, 255, 255, 0.2) !important;
+        border-radius: 8px !important;
+        color: #FAFAFA !important;
+    }
+    [data-testid="stTextInput"] input,
+    div[data-baseweb="select"] span,
+    div[data-baseweb="select"] div {
+        background-color: transparent !important;
+        color: #FAFAFA !important;
+        -webkit-text-fill-color: #FAFAFA !important;
+    }
+    [data-testid="stTextInput"] input::placeholder {
+        color: #71717A !important;
+        -webkit-text-fill-color: #71717A !important;
+    }
+    [data-testid="stTextInput"] button {
+        background-color: transparent !important;
+        color: #A1A1AA !important;
+    }
+    ul[data-baseweb="menu"] {
+        background-color: #18181D !important;
+        border: 1px solid rgba(255, 255, 255, 0.16) !important;
+    }
+    ul[data-baseweb="menu"] li {
+        color: #FAFAFA !important;
+    }
+
+    /* Все кнопки: обычные и кнопки отправки форм (Primary) */
+    button[kind="primary"],
+    button[kind="primaryFormSubmit"],
+    [data-testid="stBaseButton-primary"],
+    [data-testid="stBaseButton-primaryFormSubmit"] {
+        background-color: #2563EB !important;
+        color: #FFFFFF !important;
+        border: 1px solid #3B82F6 !important;
+        border-radius: 8px !important;
+        font-weight: 600 !important;
+        transition: background-color 0.2s var(--ease-out-expo), transform 0.15s var(--ease-out-expo) !important;
+    }
+    button[kind="primary"]:hover,
+    button[kind="primaryFormSubmit"]:hover,
+    [data-testid="stBaseButton-primary"]:hover,
+    [data-testid="stBaseButton-primaryFormSubmit"]:hover {
+        background-color: #1D4ED8 !important;
+    }
+    button[kind="primary"] *,
+    button[kind="primaryFormSubmit"] *,
+    [data-testid="stBaseButton-primary"] *,
+    [data-testid="stBaseButton-primaryFormSubmit"] * {
+        color: #FFFFFF !important;
+    }
+
+    /* Все второстепенные кнопки и ссылки (Демо-доступ, Выход, VK Support) */
+    button[kind="secondary"],
+    button[kind="secondaryFormSubmit"],
+    [data-testid="stBaseButton-secondary"],
+    [data-testid="stBaseButton-secondaryFormSubmit"],
+    a[data-testid="stBaseLinkButton-secondary"] {
+        background-color: #1C1C22 !important;
+        color: #FAFAFA !important;
+        border: 1px solid rgba(255, 255, 255, 0.22) !important;
+        border-radius: 8px !important;
+        font-weight: 500 !important;
+        transition: border-color 0.2s var(--ease-out-expo), background-color 0.2s var(--ease-out-expo) !important;
+    }
+    button[kind="secondary"]:hover,
+    button[kind="secondaryFormSubmit"]:hover,
+    [data-testid="stBaseButton-secondary"]:hover,
+    [data-testid="stBaseButton-secondaryFormSubmit"]:hover,
+    a[data-testid="stBaseLinkButton-secondary"]:hover {
+        background-color: #27272F !important;
+        border-color: rgba(255, 255, 255, 0.38) !important;
+    }
+    button[kind="secondary"] *,
+    button[kind="secondaryFormSubmit"] *,
+    [data-testid="stBaseButton-secondary"] *,
+    [data-testid="stBaseButton-secondaryFormSubmit"] *,
+    a[data-testid="stBaseLinkButton-secondary"] * {
+        color: #FAFAFA !important;
     }
 
     /* KPI карточки */
@@ -223,51 +308,6 @@ st.markdown("""
         font-size: 0.82rem;
         color: #A1A1AA !important;
         margin-bottom: 10px;
-    }
-
-    /* Поля ввода и выпадающие списки */
-    div[data-baseweb="input"] > div,
-    div[data-baseweb="select"] > div {
-        background-color: #141419 !important;
-        border: 1px solid rgba(255, 255, 255, 0.16) !important;
-        border-radius: 8px !important;
-        color: #FAFAFA !important;
-    }
-    div[data-baseweb="input"] input,
-    div[data-baseweb="select"] span,
-    div[data-baseweb="select"] div {
-        color: #FAFAFA !important;
-        -webkit-text-fill-color: #FAFAFA !important;
-    }
-    ul[data-baseweb="menu"] {
-        background-color: #18181D !important;
-        border: 1px solid rgba(255, 255, 255, 0.16) !important;
-    }
-    ul[data-baseweb="menu"] li {
-        color: #FAFAFA !important;
-    }
-
-    /* Кнопки */
-    button[kind="primary"] {
-        background-color: #FAFAFA !important;
-        color: #09090B !important;
-        border: 1px solid #FAFAFA !important;
-        border-radius: 8px !important;
-        font-weight: 600 !important;
-    }
-    button[kind="primary"] p, button[kind="primary"] span {
-        color: #09090B !important;
-    }
-    button[kind="secondary"], a[kind="secondary"] {
-        background-color: #1C1C22 !important;
-        color: #FAFAFA !important;
-        border: 1px solid rgba(255, 255, 255, 0.18) !important;
-        border-radius: 8px !important;
-        font-weight: 500 !important;
-    }
-    button[kind="secondary"] p, a[kind="secondary"] p,
-    button[kind="secondary"] span, a[kind="secondary"] span {
-        color: #FAFAFA !important;
     }
 
     /* Таблица */
@@ -352,7 +392,7 @@ def get_demo_data() -> pd.DataFrame:
         ("2026-12-03", "Корпус А", "Не ловит университетский Wi-Fi EduNet в главном корпусе на 2 этаже, постоянно выкидывает."),
         ("2026-12-03", "Корпус А", "Очень слабый интернет и обрывы Wi-Fi в корпусе А возле библиотеки, невозможно открыть портал."),
         ("2026-12-04", "Деканат ИВТ", "Не могу заказать справку об обучении в личном кабинете, выдаёт ошибку 500. Иванов Иван Иванович"),
-        ("2026-12-04", "Деканат ИВТ", "Личный кабинет студента зависает при подаче заявления на матпомомощь, ошибка сервера."),
+        ("2026-12-04", "Деканат ИВТ", "Личный кабинет студента зависает при подаче заявления на матпомощь, ошибка сервера."),
         ("2026-12-05", "Корпус И", "В столовой корпуса И огромные очереди на кассе, терминал оплаты картой зависает."),
         ("2026-12-06", "Корпус Г", "В Г-210 дует из окна и не закрывается рама, в аудитории очень холодно."),
         ("2026-12-07", "Общежитие №3", "Пропало отопление в правом крыле общежития №3 и до сих пор перебои с горячей водой."),
