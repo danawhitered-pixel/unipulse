@@ -777,4 +777,506 @@ if not st.session_state.authenticated:
 # --- Данные и анализ ---
 def get_demo_data() -> pd.DataFrame:
     samples = [
-        ("2026-12-01", "Корпус Г", "В аудитории Г-3
+        ("2026-12-01", "Корпус Г", "В аудитории Г-304 не работает проектор и нет кабеля HDMI, срывается лекция. Тел: +7 927 111-22-33"),
+        ("2026-12-01", "Корпус Г", "Снова сломан проектор в Г-304, экран мигает и выключается каждые 5 минут."),
+        ("2026-12-02", "Общежитие №3", "В общежитии 3 на 4 этаже второй день нет горячей воды, из крана идёт ржавая."),
+        ("2026-12-02", "Общежитие №3", "Когда включат горячую воду в 3 общежитии? Невозможно помыться, батареи еле тёплые."),
+        ("2026-12-03", "Корпус А", "Не ловит университетский Wi-Fi EduNet в главном корпусе на 2 этаже, постоянно выкидывает."),
+        ("2026-12-03", "Корпус А", "Очень слабый интернет и обрывы Wi-Fi в корпусе А возле библиотеки, невозможно открыть портал."),
+        ("2026-12-04", "Деканат ИВТ", "Не могу заказать справку об обучении в личном кабинете, выдаёт ошибку 500. Иванов Иван Иванович"),
+        ("2026-12-04", "Деканат ИВТ", "Личный кабинет студента зависает при подаче заявления на матпомощь, ошибка сервера."),
+        ("2026-12-05", "Корпус И", "В столовой корпуса И огромные очереди на кассе, терминал оплаты картой зависает."),
+        ("2026-12-06", "Корпус Г", "В Г-210 искрит розетка у доски и пахнет проводкой, опасно проводить пару."),
+        ("2026-12-07", "Общежитие №3", "Пропало отопление в правом крыле общежития №3 и до сих пор перебои с горячей водой."),
+        ("2026-12-08", "Корпус А", "Wi-Fi в корпусе А опять не подключается, авторизация не проходит."),
+    ]
+    df = pd.DataFrame(samples, columns=["Дата", "Локация", "Обращение"])
+    df["Источник"] = "База ЧГУ"
+    df["Статус"] = "Новый"
+    df["vk_user_id"] = np.nan
+    df["vk_ticket_id"] = np.nan
+    return df
+
+def load_any_file(uploaded_file) -> pd.DataFrame:
+    name = uploaded_file.name.lower()
+    raw = uploaded_file.getvalue()
+    if name.endswith(".xlsx") or name.endswith(".xls"):
+        df = pd.read_excel(io.BytesIO(raw))
+    else:
+        detected = chardet.detect(raw)
+        enc = detected.get("encoding") or "utf-8"
+        try:
+            text = raw.decode(enc)
+        except Exception:
+            text = raw.decode("cp1251", errors="replace")
+
+        if name.endswith(".txt"):
+            lines = [line.strip() for line in text.splitlines() if line.strip()]
+            df = pd.DataFrame({"Обращение": lines})
+        else:
+            first_lines = "\n".join(text.splitlines()[:5])
+            sep = ";" if first_lines.count(";") >= first_lines.count(",") else ","
+            if first_lines.count("\t") > max(first_lines.count(";"), first_lines.count(",")):
+                sep = "\t"
+            df = pd.read_csv(io.StringIO(text), sep=sep, on_bad_lines="skip")
+
+    df["Источник"] = f"Файл: {uploaded_file.name}"
+    if "Статус" not in df.columns:
+        df["Статус"] = "Новый"
+    df["vk_user_id"] = np.nan
+    df["vk_ticket_id"] = np.nan
+    return df
+
+def detect_text_column(df: pd.DataFrame) -> str:
+    cols = [c for c in df.columns if c not in ("Источник", "Статус", "vk_user_id", "vk_ticket_id")]
+    if not cols:
+        return df.columns[0]
+    priority_keywords = ["обращ", "текст", "жалоб", "сообщ", "описан", "проблем", "text", "message", "comment", "body"]
+    for kw in priority_keywords:
+        for c in cols:
+            if kw in str(c).lower():
+                return c
+    ignore_keywords = ["дат", "date", "time", "врем", "id", "номер", "код", "локац"]
+    candidates = [c for c in cols if not any(ik in str(c).lower() for ik in ignore_keywords)] or cols
+    return max(candidates, key=lambda c: df[c].dropna().astype(str).str.len().mean() if len(df[c].dropna()) else 0)
+
+def analyze_incidents(df: pd.DataFrame, text_col: str, n_clusters: int) -> pd.DataFrame:
+    work = df.copy()
+    work["Обращение (обезличено)"] = work[text_col].astype(str).apply(sanitize_pii)
+    work = work[work["Обращение (обезличено)"].str.len() > 2].reset_index(drop=True)
+
+    # Авто-NER локации
+    existing_locs = work["Локация"].tolist() if "Локация" in work.columns else [""] * len(work)
+    work["Локация (NER)"] = [
+        extract_location(txt, loc)
+        for txt, loc in zip(work["Обращение (обезличено)"], existing_locs)
+    ]
+
+    texts = work["Обращение (обезличено)"].tolist()
+    if len(texts) < 2:
+        work["cluster_id"] = 0
+        cluster_titles = {0: "К-01 · Входящий сигнал"}
+    else:
+        k = min(n_clusters, len(texts))
+        vec = TfidfVectorizer(ngram_range=(1, 2), max_features=1500)
+        X = vec.fit_transform(texts).toarray()
+        if k > 1:
+            model = AgglomerativeClustering(n_clusters=k, metric="euclidean", linkage="ward")
+            labels = model.fit_predict(X)
+        else:
+            labels = np.zeros(len(texts), dtype=int)
+        work["cluster_id"] = labels
+        feature_names = np.array(vec.get_feature_names_out())
+        cluster_titles = {}
+        for cid in sorted(work["cluster_id"].unique()):
+            idx = work.index[work["cluster_id"] == cid].tolist()
+            mean_tfidf = X[idx].mean(axis=0)
+            top_words = [w for w in feature_names[np.argsort(mean_tfidf)[::-1][:3]] if len(w) > 2]
+            label_str = ", ".join(top_words).capitalize() if top_words else f"Группа {cid + 1}"
+            cluster_titles[cid] = f"К-{cid + 1:02d} · {label_str}"
+
+    work["Кластер"] = work["cluster_id"].map(cluster_titles)
+    work["Служба"] = work["Обращение (обезличено)"].apply(route_department)
+
+    counts = work["cluster_id"].value_counts().to_dict()
+    risks, prios, slas = [], [], []
+    for txt, cid in zip(work["Обращение (обезличено)"], work["cluster_id"]):
+        sc, pr, sl = calc_risk_and_sla(txt, counts[cid])
+        risks.append(sc)
+        prios.append(pr)
+        slas.append(sl)
+
+    work["Индекс риска"] = risks
+    work["Приоритет"] = prios
+    work["SLA"] = slas
+
+    # Применяем вручную обновлённые статусы для файловых записей
+    for idx, row in work.iterrows():
+        if pd.isna(row.get("vk_ticket_id")) and row["Кластер"] in st.session_state.cluster_statuses:
+            work.at[idx, "Статус"] = st.session_state.cluster_statuses[row["Кластер"]]
+
+    return work.drop(columns=["cluster_id"])
+
+# --- Сайдбар ---
+live_vk_df = load_vk_incidents()
+vk_count = len(live_vk_df)
+
+with st.sidebar:
+    st.markdown(f"""
+    <div style="display:flex; align-items:center; gap:10px; margin-bottom:6px;">
+        {WOLF_SVG}
+        <div>
+            <div style="font-size:16px; font-weight:700; color:#F8FAFC;">UniPulse</div>
+            <div style="font-family:'JetBrains Mono',monospace; font-size:11px; color:#38BDF8;">LoneTensor · {st.session_state.user_role}</div>
+        </div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
+    st.markdown("<div style='font-size:12px; font-weight:600; color:#94A3B8; margin-bottom:6px;'>Загрузка файла (CSV / XLSX / TXT)</div>", unsafe_allow_html=True)
+    sb_uploaded = st.file_uploader(
+        "Файл из сайдбара",
+        type=["csv", "xlsx", "xls", "txt"],
+        label_visibility="collapsed",
+        key="sb_uploader",
+    )
+
+    st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
+    include_vk = st.checkbox(f"Подмешивать живой ВК-поток ({vk_count})", value=True)
+    only_vk = st.checkbox("Показать только живые из ВК", value=False, disabled=(vk_count == 0))
+
+    st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
+    st.markdown("<div style='font-size:12px; font-weight:600; color:#94A3B8; margin-bottom:4px;'>Количество кластеров</div>", unsafe_allow_html=True)
+    n_clusters = st.slider("Кластеры", min_value=2, max_value=12, value=5, label_visibility="collapsed")
+
+    st.markdown("<hr style='border-color:rgba(148,163,184,0.14); margin:16px 0;'>", unsafe_allow_html=True)
+    bot_color = "#10B981" if vk_bot_active else "#EF4444"
+    bot_text = f"VK Bot: Online · {vk_count} live" if vk_bot_active else "VK Bot: нет токена"
+    st.markdown(
+        f"<div style='font-family:\"JetBrains Mono\",monospace; font-size:12px; color:{bot_color}; margin-bottom:10px;'>● {bot_text}</div>",
+        unsafe_allow_html=True,
+    )
+    st.link_button("Написать боту ВК (тест)", "https://vk.com/im?sel=-244147010", use_container_width=True)
+    if vk_count > 0:
+        st.markdown("<div style='height:6px;'></div>", unsafe_allow_html=True)
+        if st.button("Очистить живые заявки ВК", use_container_width=True):
+            clear_vk_inbox()
+            st.rerun()
+
+    st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
+    if st.button("Выйти из системы", use_container_width=True, key="btn_logout"):
+        st.session_state.authenticated = False
+        st.rerun()
+
+# --- Шапка экрана ---
+st.markdown("""
+<div class="hero-bar">
+    <div class="hero-kicker">● ЧГУ ИМ. А.А. КАДЫРОВА · АВТОНОМНЫЙ КОНТУР РЕАГИРОВАНИЯ</div>
+    <h1 class="hero-title">Радар системных инцидентов UniPulse</h1>
+    <p class="hero-desc">Живой поток ВК → Защита ПДн (152-ФЗ) → Детектор ЧП и NER локаций → Служебные записки и обратная связь</p>
+</div>
+""", unsafe_allow_html=True)
+
+# --- Верхняя панель действий (Живой поток + Файл всегда доступны) ---
+bar_c1, bar_c2, bar_c3, bar_c4 = st.columns([1.9, 1.0, 0.85, 0.85])
+
+with bar_c3:
+    if st.button(f"Обновить ВК ({vk_count})", use_container_width=True, key="btn_refresh_vk"):
+        st.rerun()
+
+with bar_c4:
+    btn_label = "Скрыть загрузчик" if st.session_state.show_inline_uploader else "Загрузить файл"
+    if st.button(btn_label, use_container_width=True, type="primary", key="toggle_inline_upload"):
+        st.session_state.show_inline_uploader = not st.session_state.show_inline_uploader
+        st.rerun()
+
+inline_uploaded = None
+if st.session_state.show_inline_uploader:
+    inline_uploaded = st.file_uploader(
+        "Выберите файл обращений (CSV, Excel .xlsx/.xls или TXT)",
+        type=["csv", "xlsx", "xls", "txt"],
+        key="inline_uploader",
+    )
+
+active_file = inline_uploaded if inline_uploaded is not None else sb_uploaded
+
+if only_vk and vk_count > 0:
+    raw_df = live_vk_df.copy()
+    data_badge = f"Режим LIVE: только обращения из ВК ({vk_count})"
+else:
+    if active_file is not None:
+        try:
+            base_df = load_any_file(active_file)
+            base_label = f"Файл {active_file.name} ({len(base_df)})"
+        except Exception as e:
+            st.error(f"Не удалось прочитать файл: {e}. Загружен контрольный поток.")
+            base_df = get_demo_data()
+            base_label = f"База ЧГУ ({len(base_df)})"
+    else:
+        base_df = get_demo_data()
+        base_label = f"База ЧГУ им. А.А. Кадырова ({len(base_df)})"
+
+    if include_vk and vk_count > 0:
+        base_text_col = detect_text_column(base_df)
+        vk_aligned = live_vk_df.copy()
+        if base_text_col != "Обращение":
+            vk_aligned = vk_aligned.rename(columns={"Обращение": base_text_col})
+        raw_df = pd.concat([vk_aligned, base_df], ignore_index=True)
+        data_badge = f"LIVE ВК ({vk_count}) + {base_label}"
+    else:
+        raw_df = base_df
+        data_badge = base_label
+
+with bar_c1:
+    st.markdown(
+        f"<div style='background:#111726; border:1px solid rgba(148,163,184,0.16); border-radius:10px; "
+        f"padding:9px 14px; font-family:\"JetBrains Mono\",monospace; font-size:12px; color:#CBD5E1; height:40px; "
+        f"display:flex; align-items:center;'>{data_badge}</div>",
+        unsafe_allow_html=True,
+    )
+
+text_col = detect_text_column(raw_df)
+selectable_cols = [c for c in raw_df.columns if c not in ("Источник", "Статус", "vk_user_id", "vk_ticket_id")]
+with bar_c2:
+    if len(selectable_cols) > 1:
+        text_col = st.selectbox(
+            "Колонка текста",
+            selectable_cols,
+            index=selectable_cols.index(text_col) if text_col in selectable_cols else 0,
+            label_visibility="collapsed",
+        )
+
+st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
+result_df = analyze_incidents(raw_df, text_col, n_clusters)
+
+# --- 6. Детектор ЧП: автоматический баннер немедленной эскалации ---
+emergencies = result_df[result_df["Приоритет"] == "Критический (ЧП)"]
+if not emergencies.empty:
+    top_em = emergencies.iloc[0]
+    st.markdown(f"""
+    <div class="emergency-banner">
+        <div>
+            <div class="em-title">⚠️ ДЕТЕКТОР ЧП: ОБНАРУЖЕН КРИТИЧЕСКИЙ ИНЦИДЕНТ (РИСК {top_em['Индекс риска']}/100)</div>
+            <div class="em-body">
+                <b>{top_em['Локация (NER)']}</b> → {top_em['Служба']}: «{top_em['Обращение (обезличено)'][:140]}»
+                (всего критических сигналов: {len(emergencies)})
+            </div>
+        </div>
+        <div class="em-sla">SLA: {top_em['SLA']}</div>
+    </div>
+    """, unsafe_allow_html=True)
+
+# --- KPI сетка ---
+total_cnt = len(result_df)
+clusters_cnt = result_df["Кластер"].nunique()
+crit_cnt = int(result_df["Приоритет"].isin(["Критический (ЧП)", "Высокий (системный)"]).sum())
+pii_cnt = int(result_df["Обращение (обезличено)"].str.contains(r"\[ТЕЛЕФОН\]|\[EMAIL\]|\[ФИО\]").sum())
+max_risk = int(result_df["Индекс риска"].max()) if total_cnt > 0 else 0
+
+crit_tag = f"<span class='kpi-tag tag-red'>Риск {max_risk}/100</span>" if crit_cnt > 0 else "<span class='kpi-tag tag-green'>Норма</span>"
+
+st.markdown(f"""
+<div class="kpi-grid">
+    <div class="kpi-card">
+        <div class="kpi-top"><span class="kpi-label">Входящий поток</span><span class="kpi-tag tag-cyan">{vk_count} live ВК</span></div>
+        <div class="kpi-num">{total_cnt}</div>
+        <div class="kpi-sub">обращений обработано</div>
+    </div>
+    <div class="kpi-card">
+        <div class="kpi-top"><span class="kpi-label">Системные кластеры</span><span class="kpi-tag tag-cyan">k={n_clusters}</span></div>
+        <div class="kpi-num">{clusters_cnt}</div>
+        <div class="kpi-sub">очагов выделено ИИ</div>
+    </div>
+    <div class="kpi-card">
+        <div class="kpi-top"><span class="kpi-label">ЧП и массовые сбои</span>{crit_tag}</div>
+        <div class="kpi-num">{crit_cnt}</div>
+        <div class="kpi-sub">требуют быстрой реакции</div>
+    </div>
+    <div class="kpi-card">
+        <div class="kpi-top"><span class="kpi-label">Защита ПДн (152-ФЗ)</span><span class="kpi-tag tag-green">Активно</span></div>
+        <div class="kpi-num">{pii_cnt}</div>
+        <div class="kpi-sub">записей обезличено</div>
+    </div>
+</div>
+""", unsafe_allow_html=True)
+
+# --- Вкладки ---
+tab_analytics, tab_heatmap, tab_actions, tab_registry = st.tabs([
+    "Аналитика и маршрутизация",
+    "Тепловая карта кампуса (NER)",
+    "Реагирование, ВК-ответ и служебки",
+    "Реестр обращений и экспорт",
+])
+
+with tab_analytics:
+    g1, g2 = st.columns([1.25, 1])
+
+    with g1:
+        cluster_agg = (
+            result_df.groupby("Кластер", as_index=False)
+            .agg(Количество=("Обращение (обезличено)", "count"), Макс_риск=("Индекс риска", "max"))
+            .sort_values(["Количество", "Макс_риск"], ascending=[True, True])
+        )
+        bar_colors = [
+            "#EF4444" if r >= 75 else ("#38BDF8" if c >= 3 else "#3B4A6B")
+            for c, r in zip(cluster_agg["Количество"], cluster_agg["Макс_риск"])
+        ]
+
+        fig_bar = go.Figure(
+            go.Bar(
+                x=cluster_agg["Количество"],
+                y=cluster_agg["Кластер"],
+                orientation="h",
+                marker=dict(color=bar_colors, line=dict(width=0)),
+                customdata=cluster_agg["Макс_риск"],
+                hovertemplate="<b>%{y}</b><br>Обращений: %{x}<br>Индекс риска: %{customdata}/100<extra></extra>",
+            )
+        )
+        fig_bar.update_layout(
+            title=dict(text="Концентрация инцидентов и индекс ЧП", font=dict(size=15, color="#F8FAFC"), x=0),
+            paper_bgcolor="#111726",
+            plot_bgcolor="#111726",
+            font=dict(family="Inter, sans-serif", color="#CBD5E1", size=12),
+            margin=dict(l=16, r=18, t=48, b=16),
+            height=340,
+            bargap=0.3,
+            xaxis=dict(showgrid=True, gridcolor="rgba(148,163,184,0.08)", zeroline=False, dtick=1, tickfont=dict(color="#94A3B8")),
+            yaxis=dict(showgrid=False, tickfont=dict(color="#F8FAFC")),
+        )
+        st.plotly_chart(fig_bar, use_container_width=True, config={"displayModeBar": False})
+
+    with g2:
+        dept_counts = result_df["Служба"].value_counts().reset_index()
+        dept_counts.columns = ["Служба", "Обращений"]
+
+        fig_pie = px.pie(
+            dept_counts,
+            names="Служба",
+            values="Обращений",
+            hole=0.62,
+            color_discrete_sequence=["#38BDF8", "#818CF8", "#0284C7", "#6366F1", "#334155"],
+        )
+        fig_pie.update_traces(
+            textposition="inside",
+            textinfo="percent",
+            textfont=dict(color="#07090F", size=12),
+            marker=dict(line=dict(color="#111726", width=2)),
+            hovertemplate="<b>%{label}</b><br>Обращений: %{value} (%{percent})<extra></extra>",
+        )
+        fig_pie.update_layout(
+            title=dict(text="Маршрутизация по службам ЧГУ им. А.А. Кадырова", font=dict(size=15, color="#F8FAFC"), x=0),
+            paper_bgcolor="#111726",
+            font=dict(family="Inter, sans-serif", color="#F8FAFC", size=12),
+            margin=dict(l=16, r=16, t=48, b=16),
+            height=340,
+            legend=dict(orientation="v", yanchor="middle", y=0.5, font=dict(size=11.5, color="#CBD5E1")),
+        )
+        st.plotly_chart(fig_pie, use_container_width=True, config={"displayModeBar": False})
+
+with tab_heatmap:
+    pivot = pd.crosstab(result_df["Локация (NER)"], result_df["Служба"])
+    fig_hm = go.Figure(
+        data=go.Heatmap(
+            z=pivot.values,
+            x=pivot.columns.tolist(),
+            y=pivot.index.tolist(),
+            colorscale=[[0.0, "#0D111C"], [0.35, "#1E3A5F"], [0.7, "#0284C7"], [1.0, "#EF4444"]],
+            text=pivot.values,
+            texttemplate="%{text}",
+            textfont=dict(color="#F8FAFC", size=13),
+            hovertemplate="Локация: <b>%{y}</b><br>Служба: <b>%{x}</b><br>Инцидентов: %{z}<extra></extra>",
+            showscale=True,
+        )
+    )
+    fig_hm.update_layout(
+        title=dict(text="Тепловая карта очагов: Локация (авто-NER) × Служба ЧГУ им. А.А. Кадырова", font=dict(size=15, color="#F8FAFC"), x=0),
+        paper_bgcolor="#111726",
+        plot_bgcolor="#111726",
+        font=dict(family="Inter, sans-serif", color="#CBD5E1", size=12),
+        margin=dict(l=16, r=16, t=48, b=16),
+        height=380,
+        xaxis=dict(tickfont=dict(color="#CBD5E1")),
+        yaxis=dict(tickfont=dict(color="#F8FAFC")),
+    )
+    st.plotly_chart(fig_hm, use_container_width=True, config={"displayModeBar": False})
+
+with tab_actions:
+    # Сортируем кластеры по максимальному риску, чтобы ЧП были первыми
+    ordered_clusters = (
+        result_df.groupby("Кластер")["Индекс риска"]
+        .max()
+        .sort_values(ascending=False)
+        .index.tolist()
+    )
+    selected_cluster = st.selectbox("Выберите кластер для реагирования и формирования документа", ordered_clusters)
+    c_df = result_df[result_df["Кластер"] == selected_cluster]
+
+    top_dept = c_df["Служба"].mode().iloc[0]
+    top_risk = int(c_df["Индекс риска"].max())
+    top_prio = c_df.sort_values("Индекс риска", ascending=False)["Приоритет"].iloc[0]
+    top_sla = c_df.sort_values("Индекс риска", ascending=False)["SLA"].iloc[0]
+    c_locs = c_df["Локация (NER)"].unique().tolist()
+    c_quotes = c_df["Обращение (обезличено)"].tolist()
+    vk_rows = c_df[c_df["vk_user_id"].notna()]
+
+    act_l, act_r = st.columns([1.05, 1.15])
+
+    with act_l:
+        st.markdown("#### Замкнутый цикл: статус и уведомление в ВК")
+        st.markdown(
+            f"<div style='font-size:13px; color:#94A3B8; margin-bottom:12px;'>"
+            f"Служба: <b style='color:#F8FAFC'>{top_dept}</b> · Риск: <b style='color:#38BDF8'>{top_risk}/100</b> · "
+            f"Заявок из ВК в кластере: <b style='color:#10B981'>{len(vk_rows)}</b></div>",
+            unsafe_allow_html=True,
+        )
+        new_status = st.selectbox("Новый статус инцидента", ["Новый", "В работе", "Решено"], index=1)
+        dispatch_note = st.text_area(
+            "Комментарий диспетчера (уйдёт заявителям в ВК)",
+            placeholder="Например: Бригада ИТ-службы направлена в аудиторию, ориентировочное время устранения — 40 минут.",
+            height=90,
+        )
+        if st.button("Применить статус и уведомить в ВК", type="primary", use_container_width=True):
+            st.session_state.cluster_statuses[selected_cluster] = new_status
+            ticket_ids = vk_rows["vk_ticket_id"].dropna().astype(int).tolist()
+            user_ids = vk_rows["vk_user_id"].dropna().astype(int).tolist()
+            update_vk_tickets_status(ticket_ids, new_status)
+            sent_cnt = send_vk_notifications(user_ids, selected_cluster, top_dept, new_status, dispatch_note)
+            if sent_cnt > 0:
+                st.success(f"Статус обновлён на «{new_status}». Отправлено уведомлений в ВК: {sent_cnt}.")
+            else:
+                st.success(f"Статус кластера обновлён на «{new_status}». (В этом кластере нет живых заявок из ВК для рассылки.)")
+
+    with act_r:
+        st.markdown("#### Автогенератор служебной записки (ЧГУ им. А.А. Кадырова)")
+        quotes_html = "".join(f"<li>{escape(q)}</li>" for q in c_quotes[:5])
+        st.markdown(f"""
+        <div class="memo-preview">
+            <div style="text-align:right; color:#94A3B8; font-size:12px;">
+                Руководителю подразделения: <b>{escape(top_dept)}</b><br/>
+                ФГБОУ ВО «ЧГУ им. А.А. Кадырова»
+            </div>
+            <div style="text-align:center; font-weight:700; color:#F8FAFC; margin:12px 0 8px 0;">СЛУЖЕБНАЯ ЗАПИСКА</div>
+            <div><b>Кластер:</b> {escape(selected_cluster)}</div>
+            <div><b>Критичность:</b> {escape(top_prio)} · <b>Индекс риска:</b> {top_risk}/100 · <b>SLA:</b> {escape(top_sla)}</div>
+            <div><b>Локации (NER):</b> {escape(', '.join(c_locs))}</div>
+            <div style="margin-top:8px;"><b>Обезличенные сигналы (152-ФЗ):</b></div>
+            <ul style="margin:4px 0 0 18px; padding:0;">{quotes_html}</ul>
+        </div>
+        """, unsafe_allow_html=True)
+
+        st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
+        docx_bytes = build_memo_docx(top_dept, selected_cluster, top_prio, top_sla, top_risk, c_locs, c_quotes)
+        st.download_button(
+            label="Скачать служебную записку (.docx)",
+            data=docx_bytes,
+            file_name=f"sluzhebnaya_zapiska_chgu_{datetime.datetime.now().strftime('%d%m_%H%M')}.docx",
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            type="primary",
+            use_container_width=True,
+        )
+
+with tab_registry:
+    f1, f2, f3 = st.columns([1.4, 1, 0.8])
+    with f1:
+        search_q = st.text_input("Поиск по тексту", placeholder="Например: искрит, проектор, общежитие, Wi-Fi...", label_visibility="collapsed")
+    with f2:
+        dept_filter = st.selectbox("Фильтр по службе", ["Все службы"] + sorted(result_df["Служба"].unique().tolist()), label_visibility="collapsed")
+    with f3:
+        export_cols = [c for c in result_df.columns if c not in ("vk_user_id", "vk_ticket_id")]
+        csv_export = result_df[export_cols].to_csv(index=False).encode("utf-8-sig")
+        st.download_button(
+            label="Скачать отчёт CSV",
+            data=csv_export,
+            file_name="unipulse_kadyrov_report.csv",
+            mime="text/csv",
+            type="primary",
+            use_container_width=True,
+        )
+
+    filtered_df = result_df[export_cols].copy()
+    if dept_filter != "Все службы":
+        filtered_df = filtered_df[filtered_df["Служба"] == dept_filter]
+    if search_q.strip():
+        filtered_df = filtered_df[filtered_df["Обращение (обезличено)"].str.contains(search_q.strip(), case=False, na=False)]
+
+    st.dataframe(filtered_df, use_container_width=True, height=380, hide_index=True)
