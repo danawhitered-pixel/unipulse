@@ -1,12 +1,19 @@
 import io
+import json
+import os
+import random
 import re
+import threading
+import time
 import chardet
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+import vk_api
 from sklearn.cluster import AgglomerativeClustering
 from sklearn.feature_extraction.text import TfidfVectorizer
+from vk_api.bot_longpoll import VkBotEventType, VkBotLongPoll
 
 st.set_page_config(
     page_title="UniPulse — LoneTensor",
@@ -14,6 +21,90 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+# --- Автономный фоновый воркер ВК-бота (Singleton) ---
+GROUP_ID = 244147010
+
+def _make_vk_keyboard():
+    return json.dumps({
+        "one_time": False,
+        "buttons": [
+            [
+                {"action": {"type": "text", "label": "Как загрузить файл?"}, "color": "primary"},
+                {"action": {"type": "text", "label": "Не открывается сайт"}, "color": "secondary"},
+            ],
+            [
+                {"action": {"type": "text", "label": "Сообщить о проблеме"}, "color": "positive"},
+                {"action": {"type": "text", "label": "О системе LoneTensor"}, "color": "secondary"},
+            ],
+        ],
+    }, ensure_ascii=False)
+
+def _vk_bot_loop(token: str):
+    kb = _make_vk_keyboard()
+    while True:
+        try:
+            vk_session = vk_api.VkApi(token=token)
+            vk = vk_session.get_api()
+            longpoll = VkBotLongPoll(vk_session, GROUP_ID)
+            for event in longpoll.listen():
+                if event.type == VkBotEventType.MESSAGE_NEW:
+                    msg = event.obj.message
+                    user_id = msg["from_id"]
+                    text = msg.get("text", "").strip().lower()
+
+                    if "загрузить" in text or "файл" in text:
+                        reply = (
+                            "В левом меню сайта UniPulse нажмите «Browse files» и выберите таблицу "
+                            "в формате CSV, Excel (.xlsx) или TXT. Кодировка и разделители определятся автоматически."
+                        )
+                    elif "не открывается" in text or "сайт" in text:
+                        reply = (
+                            "Актуальный адрес панели мониторинга: https://unipulsetensor.streamlit.app\n"
+                            "Если страница заснула после простоя, подождите 15–20 секунд до пробуждения сервера."
+                        )
+                    elif "проблем" in text:
+                        reply = (
+                            "Опишите ситуацию одним сообщением (укажите корпус, аудиторию или суть сбоя). "
+                            "Обращение будет обезличено по 152-ФЗ и передано в диспетчерский контур."
+                        )
+                    elif "lonetensor" in text or "системе" in text:
+                        reply = (
+                            "UniPulse × LoneTensor — система раннего выявления системных инцидентов ЧГУ: "
+                            "автоматическая очистка ПДн, семантическая кластеризация жалоб и маршрутизация по службам."
+                        )
+                    else:
+                        reply = (
+                            "Доброго времени суток! 👋\n"
+                            "Спасибо за обращение. Менеджер подключится к чату через пару минут — "
+                            "пожалуйста, оставайтесь на связи!"
+                        )
+
+                    vk.messages.send(
+                        user_id=user_id,
+                        message=reply,
+                        random_id=random.randint(1, 2_147_483_647),
+                        keyboard=kb,
+                    )
+        except Exception:
+            time.sleep(5)
+
+@st.cache_resource
+def start_vk_bot_background():
+    token = ""
+    try:
+        token = st.secrets.get("VK_GROUP_TOKEN", "")
+    except Exception:
+        token = os.environ.get("VK_GROUP_TOKEN", "")
+
+    if not token:
+        return False
+
+    t = threading.Thread(target=_vk_bot_loop, args=(token,), daemon=True)
+    t.start()
+    return True
+
+vk_bot_active = start_vk_bot_background()
 
 # --- Принудительная высококонтрастная тёмная тема ---
 st.markdown("""
@@ -55,7 +146,6 @@ st.markdown("""
         max-width: 1380px !important;
     }
 
-    /* Сайдбар */
     section[data-testid="stSidebar"], section[data-testid="stSidebar"] > div {
         background-color: #0D0D11 !important;
         border-right: 1px solid var(--border-subtle) !important;
@@ -67,7 +157,6 @@ st.markdown("""
         padding-top: 1.5rem !important;
     }
 
-    /* Уведомления (st.error, st.info, st.success) — тёмный фон вместо светло-розового */
     [data-testid="stAlert"], [data-testid="stNotification"] {
         background-color: #181418 !important;
         border: 1px solid rgba(239, 68, 68, 0.45) !important;
@@ -78,7 +167,6 @@ st.markdown("""
         color: #FCA5A5 !important;
     }
 
-    /* Загрузчик файлов */
     [data-testid="stFileUploader"] section {
         background-color: #141419 !important;
         border: 1px dashed rgba(255, 255, 255, 0.28) !important;
@@ -90,7 +178,6 @@ st.markdown("""
         border: 1px solid rgba(255, 255, 255, 0.2) !important;
     }
 
-    /* Типографика шапки */
     .up-eyebrow {
         font-family: 'JetBrains Mono', monospace;
         font-size: 0.74rem;
@@ -125,7 +212,6 @@ st.markdown("""
         line-height: 1.5;
     }
 
-    /* Карточка входа */
     .auth-shell {
         background: linear-gradient(180deg, #15151A 0%, #101014 100%);
         border: 1px solid var(--border-subtle);
@@ -155,7 +241,6 @@ st.markdown("""
         line-height: 1.5;
     }
 
-    /* Поля ввода — жёсткий тёмный фон для всех вложенных слоёв */
     [data-testid="stTextInput"] > div,
     [data-testid="stTextInput"] div[data-baseweb="input"],
     [data-testid="stTextInput"] div[data-baseweb="base-input"],
@@ -190,7 +275,6 @@ st.markdown("""
         color: #FAFAFA !important;
     }
 
-    /* Кнопки Primary */
     button[kind="primary"],
     button[kind="primaryFormSubmit"],
     [data-testid="stBaseButton-primary"],
@@ -214,7 +298,6 @@ st.markdown("""
         color: #FFFFFF !important;
     }
 
-    /* Кнопки Secondary */
     button[kind="secondary"],
     button[kind="secondaryFormSubmit"],
     [data-testid="stBaseButton-secondary"],
@@ -242,7 +325,6 @@ st.markdown("""
         color: #FAFAFA !important;
     }
 
-    /* KPI карточки */
     .kpi-grid {
         display: grid;
         grid-template-columns: repeat(4, 1fr);
@@ -322,7 +404,6 @@ st.markdown("""
         margin-bottom: 10px;
     }
 
-    /* Таблица */
     div[data-testid="stDataFrame"] {
         border: 1px solid var(--border-subtle);
         border-radius: 10px;
@@ -525,7 +606,12 @@ with st.sidebar:
     n_clusters = st.slider("Количество кластеров", min_value=2, max_value=12, value=5, label_visibility="collapsed")
 
     st.markdown("<hr style='border-color:rgba(255,255,255,0.12); margin:20px 0;'>", unsafe_allow_html=True)
-    st.markdown("<div style='font-size:0.78rem; font-weight:600; color:#D4D4D8; margin-bottom:8px;'>ДИСПЕТЧЕРСКАЯ ПОДДЕРЖКА</div>", unsafe_allow_html=True)
+    bot_status_text = "VK Bot: Online (24/7)" if vk_bot_active else "VK Bot: требуется токен в Secrets"
+    bot_status_color = "#6EE7B7" if vk_bot_active else "#FCA5A5"
+    st.markdown(
+        f"<div style='font-family:\"JetBrains Mono\",monospace; font-size:0.74rem; color:{bot_status_color}; margin-bottom:8px;'>● {bot_status_text}</div>",
+        unsafe_allow_html=True,
+    )
     st.link_button("Открыть чат VK Support", "https://vk.com/im?sel=-244147010", use_container_width=True)
 
     st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
