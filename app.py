@@ -1,13 +1,19 @@
+import datetime
 import io
 import json
 import os
 import random
 import re
+import sqlite3
 import threading
 import time
+import zipfile
+from xml.sax.saxutils import escape
+
 import chardet
 import numpy as np
 import pandas as pd
+import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 import vk_api
@@ -16,25 +22,281 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from vk_api.bot_longpoll import VkBotEventType, VkBotLongPoll
 
 st.set_page_config(
-    page_title="UniPulse — LoneTensor",
-    page_icon="▪",
+    page_title="UniPulse × LoneTensor — ЧГУ им. А.А. Кадырова",
+    page_icon="🐺",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
-# --- Автономный фоновый воркер ВК-бота (Singleton) ---
 GROUP_ID = 244147010
+DB_PATH = "unipulse_live.db"
+DB_LOCK = threading.Lock()
 
+EMERGENCY_KEYWORDS = [
+    "искрит", "дым", "пожар", "замыкан", "затопил", "прорвал", "газ",
+    "обруш", "авари", "травм", "скорая", "опасн", "бьет током", "бьёт током",
+]
+SEVERE_KEYWORDS = [
+    "срывается", "невозможно", "ошибка 500", "второй день", "третий день",
+    "нет горячей воды", "пропало отопление", "не работает", "холодно", "отключ", "сломан",
+]
+
+# --- 1. Потокобезопасное хранилище живого потока ВК (SQLite) ---
+def init_live_db():
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS vk_inbox (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                vk_user_id INTEGER NOT NULL,
+                raw_text TEXT NOT NULL,
+                location TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'Новый'
+            )
+        """)
+        conn.commit()
+        conn.close()
+
+init_live_db()
+
+# --- 2. Ядро санитизации, NER локаций, маршрутизации и ЧП-скоринга ---
+def sanitize_pii(text: str) -> str:
+    if not isinstance(text, str):
+        return ""
+    text = re.sub(r"(\+7|8)[\s\-]?\(?\d{3}\)?[\s\-]?\d{3}[\s\-]?\d{2}[\s\-]?\d{2}", "[ТЕЛЕФОН]", text)
+    text = re.sub(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+", "[EMAIL]", text)
+    text = re.sub(r"\b[А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+\b", "[ФИО]", text)
+    return text.strip()
+
+def extract_location(text: str, existing_loc: str = "") -> str:
+    if isinstance(existing_loc, str) and existing_loc.strip() and existing_loc.strip().lower() not in ("nan", "none", "-", "не указана"):
+        return existing_loc.strip()
+    t = str(text)
+    m_obsh = re.search(r"общежити[еяию]\s*№?\s*(\d+)", t, re.IGNORECASE)
+    if m_obsh:
+        return f"Общежитие №{m_obsh.group(1)}"
+    m_obsh_rev = re.search(r"(\d+)\s*общежити", t, re.IGNORECASE)
+    if m_obsh_rev:
+        return f"Общежитие №{m_obsh_rev.group(1)}"
+    m_corp = re.search(r"корпус[еау]?\s*([А-ЯA-Z0-9]+)", t, re.IGNORECASE)
+    if m_corp:
+        return f"Корпус {m_corp.group(1).upper()}"
+    if re.search(r"главн\w*\s+корпус", t, re.IGNORECASE):
+        return "Главный корпус"
+    m_aud = re.search(r"(?:ауд\.?|аудитори[яию]|каб\.?)\s*([А-ЯA-Z])-?(\d{2,4})", t, re.IGNORECASE)
+    if m_aud:
+        return f"Корпус {m_aud.group(1).upper()}"
+    m_short_aud = re.search(r"\b([А-Я])-\d{3}\b", t)
+    if m_short_aud:
+        return f"Корпус {m_short_aud.group(1).upper()}"
+    if re.search(r"деканат", t, re.IGNORECASE):
+        return "Деканат"
+    if re.search(r"столов|буфет", t, re.IGNORECASE):
+        return "Столовая"
+    if re.search(r"библиотек", t, re.IGNORECASE):
+        return "Библиотека"
+    if re.search(r"личный кабинет|портал|сайт", t, re.IGNORECASE):
+        return "Цифровой контур (ЛК)"
+    return "Кампус (общий)"
+
+def route_department(text: str) -> str:
+    t = str(text).lower()
+    if any(w in t for w in ["wi-fi", "вайфай", "интернет", "портал", "кабинет", "ошибка", "проектор", "компьютер", "терминал"]):
+        return "Управление цифровизации и ИТ"
+    if any(w in t for w in ["вода", "отоплен", "холод", "окн", "общежити", "батаре", "крыш", "ремонт", "искрит", "дым", "проводк", "труб", "затопил", "прорвал", "пожар"]):
+        return "Административно-хозяйственная часть"
+    if any(w in t for w in ["справк", "деканат", "стипенд", "расписан", "зачет", "экзамен", "матпомощ"]):
+        return "Учебное управление / Деканат"
+    if any(w in t for w in ["столов", "буфет", "очеред", "еда"]):
+        return "Комбинат студенческого питания"
+    return "Единый диспетчерский центр"
+
+def calc_risk_and_sla(text: str, cluster_size: int):
+    t = str(text).lower()
+    has_emergency = any(w in t for w in EMERGENCY_KEYWORDS)
+    has_severe = any(w in t for w in SEVERE_KEYWORDS)
+    score = min(cluster_size * 12, 40)
+    if has_emergency:
+        score += 60
+    elif has_severe:
+        score += 30
+    score = min(score, 100)
+
+    if has_emergency or score >= 75:
+        return score, "Критический (ЧП)", "2 часа"
+    if cluster_size >= 3 or score >= 50:
+        return score, "Высокий (системный)", "8 часов"
+    if cluster_size == 2 or score >= 30:
+        return score, "Повышенный", "24 часа"
+    return score, "Штатный", "72 часа"
+
+def save_vk_incident(vk_user_id: int, raw_text: str) -> int:
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    loc = extract_location(raw_text)
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        cur = conn.execute(
+            "INSERT INTO vk_inbox (created_at, vk_user_id, raw_text, location, status) VALUES (?, ?, ?, ?, 'Новый')",
+            (now_str, int(vk_user_id), raw_text, loc),
+        )
+        ticket_id = cur.lastrowid
+        conn.commit()
+        conn.close()
+    return ticket_id
+
+def load_vk_incidents() -> pd.DataFrame:
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        df = pd.read_sql_query(
+            "SELECT id AS vk_ticket_id, created_at AS Дата, location AS Локация, "
+            "raw_text AS Обращение, vk_user_id, status AS Статус "
+            "FROM vk_inbox ORDER BY id DESC",
+            conn,
+        )
+        conn.close()
+    if not df.empty:
+        df["Источник"] = "ВК-бот (Live)"
+    return df
+
+def update_vk_tickets_status(ticket_ids, new_status: str):
+    if not ticket_ids:
+        return
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        placeholders = ",".join("?" for _ in ticket_ids)
+        conn.execute(f"UPDATE vk_inbox SET status = ? WHERE id IN ({placeholders})", [new_status, *ticket_ids])
+        conn.commit()
+        conn.close()
+
+def clear_vk_inbox():
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        conn.execute("DELETE FROM vk_inbox")
+        conn.commit()
+        conn.close()
+
+def get_vk_token() -> str:
+    try:
+        t = st.secrets.get("VK_GROUP_TOKEN", "")
+        if t:
+            return t
+    except Exception:
+        pass
+    return os.environ.get("VK_GROUP_TOKEN", "")
+
+def send_vk_notifications(user_ids, cluster_name: str, dept: str, new_status: str, note: str = "") -> int:
+    token = get_vk_token()
+    if not token or not user_ids:
+        return 0
+    vk = vk_api.VkApi(token=token).get_api()
+    sent = 0
+    extra = f"\nКомментарий диспетчера: {note.strip()}" if note.strip() else ""
+    msg = (
+        f"🔔 Обновление по вашему обращению (UniPulse × ЧГУ им. А.А. Кадырова)\n"
+        f"Кластер: {cluster_name}\n"
+        f"Ответственная служба: {dept}\n"
+        f"Новый статус: {new_status}{extra}"
+    )
+    unique_ids = set(int(u) for u in user_ids if pd.notna(u) and int(u) > 0)
+    for uid in unique_ids:
+        try:
+            vk.messages.send(user_id=uid, message=msg, random_id=random.randint(1, 2_147_483_647))
+            sent += 1
+        except Exception:
+            pass
+    return sent
+
+# --- 3. Генератор служебной записки (.docx без внешних зависимостей) ---
+def build_memo_docx(dept: str, cluster_name: str, priority: str, sla: str, risk_max: int, locations: list, quotes: list) -> bytes:
+    today_str = datetime.datetime.now().strftime("%d.%m.%Y")
+    memo_num = datetime.datetime.now().strftime("%H%M")
+    dept_dative = {
+        "Управление цифровизации и ИТ": "Начальнику Управления цифровизации и ИТ",
+        "Административно-хозяйственная часть": "Начальнику административно-хозяйственной части",
+        "Учебное управление / Деканат": "Начальнику Учебного управления / Деканату",
+        "Комбинат студенческого питания": "Руководителю Комбината студенческого питания",
+        "Единый диспетчерский центр": "Руководителю Единого диспетчерского центра",
+    }.get(dept, f"Руководителю подразделения ({dept})")
+
+    header_lines = [
+        dept_dative,
+        "ФГБОУ ВО «ЧГУ им. А.А. Кадырова»",
+        "от диспетчерского контура UniPulse × LoneTensor",
+    ]
+    loc_str = ", ".join(sorted(set(locations))) if locations else "Не уточнена"
+    body_paragraphs = [
+        (f"Исх. № УП-{memo_num} от {today_str}", True),
+        (f"О выявлении инцидента: {cluster_name}", True),
+        (
+            f"Автоматизированным аналитическим контуром UniPulse зафиксирована концентрация обращений "
+            f"(всего сигналов: {len(quotes)}), отнесённых к зоне ответственности подразделения «{dept}».",
+            False,
+        ),
+        (f"Уровень критичности: {priority} (индекс эскалации: {risk_max}/100, нормативный SLA: {sla}).", True),
+        (f"Выявленные локации (авто-NER): {loc_str}.", False),
+        ("Сводка обращений (персональные данные обезличены в соответствии с 152-ФЗ):", True),
+    ]
+    for i, q in enumerate(quotes[:12], 1):
+        body_paragraphs.append((f"{i}. {q}", False))
+    body_paragraphs.append((
+        f"Просим организовать проверку и устранение указанных неисправностей в пределах нормативного срока ({sla}) "
+        f"с обновлением статуса заявки в системе UniPulse для автоматического уведомления заявителей.",
+        False,
+    ))
+    body_paragraphs.append((f"Дата формирования: {today_str}   |   Система мониторинга UniPulse × LoneTensor", True))
+
+    content_types = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"""
+    rels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"""
+
+    def make_p(text, bold=False, align="left", size_half_pt=24, space_after=120):
+        b_tag = "<w:b/>" if bold else ""
+        return (
+            f'<w:p><w:pPr><w:jc w:val="{align}"/><w:spacing w:after="{space_after}"/></w:pPr>'
+            f'<w:r><w:rPr>{b_tag}<w:sz w:val="{size_half_pt}"/><w:szCs w:val="{size_half_pt}"/>'
+            f'<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/></w:rPr>'
+            f'<w:t xml:space="preserve">{escape(str(text))}</w:t></w:r></w:p>'
+        )
+
+    p_xml = [make_p(line, align="right", space_after=50) for line in header_lines]
+    p_xml.append(make_p("", space_after=160))
+    p_xml.append(make_p("СЛУЖЕБНАЯ ЗАПИСКА", bold=True, align="center", size_half_pt=28, space_after=200))
+    for txt, is_b in body_paragraphs:
+        p_xml.append(make_p(txt, bold=is_b, align="left" if is_b else "both", space_after=120))
+
+    doc_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f'<w:body>{"".join(p_xml)}'
+        '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="850" w:bottom="1134" w:left="1701"/></w:sectPr>'
+        '</w:body></w:document>'
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", rels)
+        zf.writestr("word/document.xml", doc_xml)
+    return buf.getvalue()
+
+# --- 4. Автономный фоновый воркер ВК-бота (Живой приём заявок в SQLite) ---
 def _make_vk_keyboard():
     return json.dumps({
         "one_time": False,
         "buttons": [
             [
-                {"action": {"type": "text", "label": "Как загрузить файл?"}, "color": "primary"},
+                {"action": {"type": "text", "label": "Сообщить о проблеме"}, "color": "positive"},
                 {"action": {"type": "text", "label": "Не открывается сайт"}, "color": "secondary"},
             ],
             [
-                {"action": {"type": "text", "label": "Сообщить о проблеме"}, "color": "positive"},
+                {"action": {"type": "text", "label": "Как загрузить файл?"}, "color": "primary"},
                 {"action": {"type": "text", "label": "О системе LoneTensor"}, "color": "secondary"},
             ],
         ],
@@ -51,32 +313,50 @@ def _vk_bot_loop(token: str):
                 if event.type == VkBotEventType.MESSAGE_NEW:
                     msg = event.obj.message
                     user_id = msg["from_id"]
-                    text = msg.get("text", "").strip().lower()
+                    raw_text = msg.get("text", "").strip()
+                    low = raw_text.lower()
 
-                    if "загрузить" in text or "файл" in text:
+                    if not raw_text:
+                        continue
+                    if low in ("начать", "start", "привет", "здравствуйте"):
                         reply = (
-                            "В левой панели UniPulse нажмите «Browse files» и выберите таблицу "
-                            "в формате CSV, Excel (.xlsx) или TXT. Кодировка и разделители определятся автоматически."
+                            "Добро пожаловать в UniPulse × LoneTensor (ЧГУ им. А.А. Кадырова).\n"
+                            "Напишите описание проблемы одним сообщением (укажите корпус или аудиторию) — "
+                            "оно сразу попадёт на радар диспетчера с защитой ПДн по 152-ФЗ."
                         )
-                    elif "не открывается" in text or "сайт" in text:
+                    elif "как загрузить" in low:
+                        reply = (
+                            "Нажмите «Загрузить файл» в верхней панели или боковом меню UniPulse "
+                            "и выберите таблицу CSV, Excel (.xlsx) или TXT. Кодировка и разделители определятся автоматически."
+                        )
+                    elif "не открывается сайт" in low:
                         reply = (
                             "Адрес панели мониторинга: https://unipulsetensor.streamlit.app\n"
-                            "Если сервер перешёл в режим ожидания после простоя, подождите 15–20 секунд до загрузки."
+                            "Если сервер перешёл в режим ожидания после простоя, подождите 15–20 секунд."
                         )
-                    elif "проблем" in text:
+                    elif low == "сообщить о проблеме":
                         reply = (
-                            "Опишите инцидент одним сообщением (укажите корпус, аудиторию или суть сбоя). "
-                            "Обращение будет обезличено по 152-ФЗ и передано в диспетчерский контур ЧГУ им. А.А. Кадырова."
+                            "Опишите проблему прямо в следующем сообщении (например: «В корпусе Г-304 не работает проектор» "
+                            "или «В общежитии №3 прорвало трубу»). Заявка автоматически уйдёт на радар ЧГУ им. А.А. Кадырова."
                         )
-                    elif "lonetensor" in text or "системе" in text:
+                    elif "о системе lonetensor" in low:
                         reply = (
-                            "UniPulse × LoneTensor — контур раннего выявления системных инцидентов ЧГУ им. А.А. Кадырова: "
-                            "автоматическая санитизация ПДн, семантическая кластеризация обращений и маршрутизация по службам."
+                            "UniPulse × LoneTensor — интеллектуальный контур мониторинга ЧГУ им. А.А. Кадырова: "
+                            "обезличивание ПДн (152-ФЗ), детектор ЧП, TF-IDF кластеризация и обратная связь в ВК."
                         )
                     else:
+                        # Реальное обращение -> в живую БД радара!
+                        ticket_id = save_vk_incident(user_id, raw_text)
+                        clean_preview = sanitize_pii(raw_text)
+                        loc = extract_location(clean_preview)
+                        dept = route_department(clean_preview)
+                        score, prio, sla = calc_risk_and_sla(clean_preview, 1)
                         reply = (
-                            "Здравствуйте. Ваше обращение принято в диспетчерский контур ЧГУ им. А.А. Кадырова. "
-                            "Оператор подключится к диалогу в ближайшее время."
+                            f"✅ Обращение #{ticket_id} принято на радар UniPulse (ЧГУ им. А.А. Кадырова).\n"
+                            f"Локация: {loc}\n"
+                            f"Контур: {dept}\n"
+                            f"Приоритет: {prio} (риск {score}/100, SLA: {sla})\n"
+                            f"Персональные данные защищены по 152-ФЗ. Вы получите уведомление при смене статуса."
                         )
 
                     vk.messages.send(
@@ -90,469 +370,342 @@ def _vk_bot_loop(token: str):
 
 @st.cache_resource
 def start_vk_bot_background():
-    token = ""
-    try:
-        token = st.secrets.get("VK_GROUP_TOKEN", "")
-    except Exception:
-        token = os.environ.get("VK_GROUP_TOKEN", "")
-
+    token = get_vk_token()
     if not token:
         return False
-
     t = threading.Thread(target=_vk_bot_loop, args=(token,), daemon=True)
     t.start()
     return True
 
 vk_bot_active = start_vk_bot_background()
 
-# --- Design System: Graphite Ramp + 4px Grid + Emil Design Eng Motion ---
+# --- 5. Современный дизайн LoneTensor (Obsidian Navy + Cyan/Indigo + Anti-Break CSS) ---
 st.markdown("""
 <style>
-    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap');
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
 
     :root {
-        --bg-sidebar: #0f0f10;
-        --bg-page: #141415;
-        --bg-card: #19191b;
-        --bg-raised: #232325;
-        --hairline: rgba(237, 237, 237, 0.08);
-        --hairline-strong: rgba(237, 237, 237, 0.16);
-        --text-primary: #ededed;
-        --text-secondary: #a1a1a6;
-        --text-muted: #85858b;
-        --accent: #3b82f6;
-        --accent-hover: #2563eb;
-        --semantic-pos: #4cc38a;
-        --semantic-neg: #e5484d;
-        --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+        --bg-void: #07090F;
+        --bg-surface: #0D111C;
+        --bg-card: #111726;
+        --bg-elevated: #182034;
+        --border-subtle: rgba(148, 163, 184, 0.14);
+        --border-accent: rgba(56, 189, 248, 0.38);
+        --text-main: #F8FAFC;
+        --text-sub: #CBD5E1;
+        --text-dim: #94A3B8;
+        --cyan: #38BDF8;
+        --indigo: #818CF8;
+        --emerald: #10B981;
+        --red: #EF4444;
+        --ease: cubic-bezier(0.16, 1, 0.3, 1);
     }
 
     html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {
         font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif !important;
-        background-color: var(--bg-page) !important;
-        color: var(--text-primary) !important;
+        background-color: var(--bg-void) !important;
+        color: var(--text-main) !important;
         -webkit-font-smoothing: antialiased;
-        font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     }
 
-    .stApp p, .stApp span, .stApp label, .stApp div, .stApp h1, .stApp h2, .stApp h3 {
-        color: var(--text-primary);
+    #MainMenu, footer, [data-testid="stDeployButton"], [data-testid="stStatusWidget"] {
+        display: none !important;
     }
-
-    #MainMenu, footer, header[data-testid="stHeader"] {
-        visibility: hidden;
-        height: 0;
+    header[data-testid="stHeader"] {
+        background-color: transparent !important;
+    }
+    [data-testid="collapsedControl"], [data-testid="stExpandSidebarButton"] {
+        background-color: var(--bg-elevated) !important;
+        border: 1px solid var(--border-accent) !important;
+        border-radius: 10px !important;
+        color: var(--cyan) !important;
+        visibility: visible !important;
+        opacity: 1 !important;
     }
 
     .block-container {
-        padding: 24px 32px 48px 32px !important;
+        padding: 1.5rem 2.25rem 3rem 2.25rem !important;
         max-width: 1440px !important;
     }
 
-    /* Sidebar: 260px fixed rhythm */
-    section[data-testid="stSidebar"] {
-        width: 260px !important;
-        min-width: 260px !important;
-        max-width: 260px !important;
-        background-color: var(--bg-sidebar) !important;
-        border-right: 1px solid var(--hairline) !important;
-    }
-    section[data-testid="stSidebar"] > div {
-        background-color: var(--bg-sidebar) !important;
-    }
-    section[data-testid="stSidebar"] .block-container {
-        padding: 20px 16px 24px 16px !important;
+    section[data-testid="stSidebar"], section[data-testid="stSidebar"] > div {
+        background-color: var(--bg-surface) !important;
+        border-right: 1px solid var(--border-subtle) !important;
     }
 
-    .sb-brand {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        height: 36px;
-        margin-bottom: 4px;
-    }
-    .sb-brand-name {
-        font-size: 15px;
-        font-weight: 600;
-        color: var(--text-primary) !important;
-        letter-spacing: -0.01em;
-    }
-    .sb-meta {
-        font-family: 'JetBrains Mono', monospace;
-        font-size: 12px;
-        color: var(--text-muted) !important;
-        margin-bottom: 20px;
-    }
-    .sb-section-label {
-        font-size: 12px;
-        font-weight: 500;
-        color: var(--text-secondary) !important;
-        margin-top: 24px;
-        margin-bottom: 8px;
-    }
-    .sb-divider {
-        height: 1px;
-        background-color: var(--hairline);
-        margin: 20px -16px;
-    }
-    .sb-status {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        height: 32px;
-        font-family: 'JetBrains Mono', monospace;
-        font-size: 12px;
-        color: var(--text-secondary) !important;
-        margin-bottom: 8px;
-    }
-    .status-dot {
-        width: 6px;
-        height: 6px;
-        border-radius: 50%;
-        flex-shrink: 0;
-    }
-
-    /* File uploader */
-    [data-testid="stFileUploader"] section {
-        background-color: var(--bg-card) !important;
-        border: 1px solid var(--hairline) !important;
-        border-radius: 8px !important;
-        padding: 12px !important;
-        transition: border-color 160ms var(--ease-out);
-    }
-    [data-testid="stFileUploader"] section:hover {
-        border-color: var(--hairline-strong) !important;
-    }
-    [data-testid="stFileUploader"] button {
-        background-color: var(--bg-raised) !important;
-        color: var(--text-primary) !important;
-        border: 1px solid var(--hairline) !important;
-        border-radius: 6px !important;
-        font-size: 12px !important;
-        height: 32px !important;
-    }
-
-    /* Alerts */
-    [data-testid="stAlert"], [data-testid="stNotification"] {
-        background-color: var(--bg-card) !important;
-        border: 1px solid rgba(229, 72, 77, 0.35) !important;
-        border-radius: 8px !important;
-        padding: 12px 16px !important;
-    }
-    [data-testid="stAlert"] * {
-        color: #f3a6a8 !important;
-        font-size: 13px !important;
-    }
-
-    /* Page Header */
-    .page-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: flex-end;
-        padding-bottom: 20px;
-        margin-bottom: 24px;
-        border-bottom: 1px solid var(--hairline);
-    }
-    .page-context {
-        font-size: 13px;
-        color: var(--text-muted) !important;
-        margin-bottom: 4px;
-    }
-    .page-title {
-        font-size: 24px;
-        font-weight: 600;
-        letter-spacing: -0.02em;
-        line-height: 1.25;
-        color: var(--text-primary) !important;
-        margin: 0;
-    }
-    .page-subtitle {
-        font-size: 14px;
-        color: var(--text-secondary) !important;
-        margin: 4px 0 0 0;
-        max-width: 65ch;
-    }
-
-    /* Login Card */
-    .auth-card {
-        background-color: var(--bg-card);
-        border: 1px solid var(--hairline);
-        border-radius: 12px;
-        padding: 24px;
-        margin-bottom: 16px;
-    }
-    .auth-header {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        margin-bottom: 16px;
-    }
-    .auth-org {
-        font-size: 13px;
-        color: var(--text-secondary) !important;
-    }
-    .auth-title {
-        font-size: 20px;
-        font-weight: 600;
-        letter-spacing: -0.02em;
-        color: var(--text-primary) !important;
-        margin: 0 0 8px 0;
-    }
-    .auth-desc {
-        font-size: 14px;
-        color: var(--text-secondary) !important;
-        line-height: 1.5;
-        margin: 0;
-        max-width: 65ch;
-    }
-
-    /* Inputs & Selects */
+    /* Все поля ввода, текстовые области и выпадающие списки */
     [data-testid="stTextInput"] > div,
+    [data-testid="stTextInput"] > div > div,
     [data-testid="stTextInput"] div[data-baseweb="input"],
     [data-testid="stTextInput"] div[data-baseweb="base-input"],
+    [data-testid="stTextArea"] textarea,
     div[data-baseweb="select"] > div {
-        background-color: var(--bg-raised) !important;
-        border: 1px solid var(--hairline) !important;
-        border-radius: 8px !important;
-        min-height: 36px !important;
-        transition: border-color 160ms var(--ease-out) !important;
+        background-color: #131929 !important;
+        border: 1px solid rgba(148, 163, 184, 0.24) !important;
+        border-radius: 10px !important;
+        color: #F8FAFC !important;
+        transition: border-color 180ms var(--ease), box-shadow 180ms var(--ease) !important;
     }
     [data-testid="stTextInput"] div[data-baseweb="input"]:focus-within,
     div[data-baseweb="select"] > div:focus-within {
-        border-color: var(--accent) !important;
+        border-color: var(--cyan) !important;
+        box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.15) !important;
     }
     [data-testid="stTextInput"] input,
+    [data-testid="stTextArea"] textarea,
     div[data-baseweb="select"] span,
     div[data-baseweb="select"] div {
         background-color: transparent !important;
-        color: var(--text-primary) !important;
-        -webkit-text-fill-color: var(--text-primary) !important;
-        font-size: 13px !important;
+        color: #F8FAFC !important;
+        -webkit-text-fill-color: #F8FAFC !important;
+        caret-color: #38BDF8 !important;
+        font-size: 14px !important;
     }
-    [data-testid="stTextInput"] input::placeholder {
-        color: var(--text-muted) !important;
-        -webkit-text-fill-color: var(--text-muted) !important;
+    [data-testid="stTextInput"] input::placeholder,
+    [data-testid="stTextArea"] textarea::placeholder {
+        color: #64748B !important;
+        -webkit-text-fill-color: #64748B !important;
     }
     [data-testid="stTextInput"] button {
         background-color: transparent !important;
-        color: var(--text-muted) !important;
+        color: #94A3B8 !important;
     }
+    [data-testid="stTextInput"] label p,
+    [data-testid="stSelectbox"] label p,
+    [data-testid="stTextArea"] label p {
+        color: #CBD5E1 !important;
+        font-size: 13px !important;
+        font-weight: 500 !important;
+    }
+
     ul[data-baseweb="menu"] {
-        background-color: var(--bg-raised) !important;
-        border: 1px solid var(--hairline-strong) !important;
-        border-radius: 8px !important;
+        background-color: #131929 !important;
+        border: 1px solid var(--border-accent) !important;
+        border-radius: 10px !important;
     }
     ul[data-baseweb="menu"] li {
-        color: var(--text-primary) !important;
-        font-size: 13px !important;
+        color: #F8FAFC !important;
+    }
+    ul[data-baseweb="menu"] li:hover {
+        background-color: #1E293B !important;
     }
 
-    /* Buttons: off-white primary on dark, raised hairline secondary, active scale(0.97) */
-    button[kind="primary"],
-    button[kind="primaryFormSubmit"],
-    [data-testid="stBaseButton-primary"],
-    [data-testid="stBaseButton-primaryFormSubmit"] {
-        background-color: #ededed !important;
-        color: #141415 !important;
-        border: 1px solid #ededed !important;
+    [data-testid="stAlert"] {
+        background-color: rgba(239, 68, 68, 0.12) !important;
+        border: 1px solid rgba(239, 68, 68, 0.4) !important;
+        border-radius: 10px !important;
+    }
+    [data-testid="stAlert"] * {
+        color: #FCA5A5 !important;
+    }
+
+    [data-testid="stFileUploader"] section {
+        background-color: #111726 !important;
+        border: 1px dashed rgba(56, 189, 248, 0.35) !important;
+        border-radius: 12px !important;
+        padding: 14px !important;
+    }
+    [data-testid="stFileUploader"] section * {
+        color: #CBD5E1 !important;
+    }
+    [data-testid="stFileUploader"] button {
+        background-color: #1E293B !important;
+        color: #F8FAFC !important;
+        border: 1px solid rgba(56, 189, 248, 0.3) !important;
         border-radius: 8px !important;
-        height: 36px !important;
-        padding: 0 16px !important;
-        font-size: 13px !important;
-        font-weight: 500 !important;
-        transition: background-color 150ms var(--ease-out), transform 120ms var(--ease-out) !important;
     }
-    button[kind="primary"]:hover,
-    button[kind="primaryFormSubmit"]:hover,
-    [data-testid="stBaseButton-primary"]:hover,
-    [data-testid="stBaseButton-primaryFormSubmit"]:hover {
-        background-color: #ffffff !important;
+
+    button[kind="primary"], [data-testid="stBaseButton-primary"] {
+        background: linear-gradient(135deg, #0284C7 0%, #4F46E5 100%) !important;
+        color: #FFFFFF !important;
+        border: 1px solid rgba(56, 189, 248, 0.4) !important;
+        border-radius: 10px !important;
+        font-weight: 600 !important;
+        height: 40px !important;
+        transition: opacity 160ms var(--ease), transform 120ms var(--ease) !important;
     }
-    button[kind="primary"]:active,
-    button[kind="primaryFormSubmit"]:active,
-    [data-testid="stBaseButton-primary"]:active,
-    [data-testid="stBaseButton-primaryFormSubmit"]:active {
+    button[kind="primary"]:hover, [data-testid="stBaseButton-primary"]:hover {
+        opacity: 0.92 !important;
+    }
+    button[kind="primary"]:active, [data-testid="stBaseButton-primary"]:active {
         transform: scale(0.97) !important;
     }
-    button[kind="primary"] *,
-    button[kind="primaryFormSubmit"] *,
-    [data-testid="stBaseButton-primary"] *,
-    [data-testid="stBaseButton-primaryFormSubmit"] * {
-        color: #141415 !important;
+    button[kind="primary"] *, [data-testid="stBaseButton-primary"] * {
+        color: #FFFFFF !important;
     }
 
-    button[kind="secondary"],
-    button[kind="secondaryFormSubmit"],
-    [data-testid="stBaseButton-secondary"],
-    [data-testid="stBaseButton-secondaryFormSubmit"],
-    a[data-testid="stBaseLinkButton-secondary"] {
-        background-color: var(--bg-raised) !important;
-        color: var(--text-primary) !important;
-        border: 1px solid var(--hairline) !important;
-        border-radius: 8px !important;
-        height: 36px !important;
-        padding: 0 16px !important;
-        font-size: 13px !important;
+    button[kind="secondary"], [data-testid="stBaseButton-secondary"], a[data-testid="stBaseLinkButton-secondary"] {
+        background-color: #131929 !important;
+        color: #F8FAFC !important;
+        border: 1px solid rgba(148, 163, 184, 0.24) !important;
+        border-radius: 10px !important;
         font-weight: 500 !important;
-        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06) !important;
-        transition: border-color 150ms var(--ease-out), background-color 150ms var(--ease-out), transform 120ms var(--ease-out) !important;
+        height: 40px !important;
+        transition: border-color 160ms var(--ease), background-color 160ms var(--ease), transform 120ms var(--ease) !important;
     }
-    button[kind="secondary"]:hover,
-    button[kind="secondaryFormSubmit"]:hover,
-    [data-testid="stBaseButton-secondary"]:hover,
-    [data-testid="stBaseButton-secondaryFormSubmit"]:hover,
-    a[data-testid="stBaseLinkButton-secondary"]:hover {
-        background-color: #2a2a2d !important;
-        border-color: var(--hairline-strong) !important;
+    button[kind="secondary"]:hover, [data-testid="stBaseButton-secondary"]:hover, a[data-testid="stBaseLinkButton-secondary"]:hover {
+        background-color: #1C253B !important;
+        border-color: var(--cyan) !important;
     }
-    button[kind="secondary"]:active,
-    button[kind="secondaryFormSubmit"]:active,
-    [data-testid="stBaseButton-secondary"]:active,
-    [data-testid="stBaseButton-secondaryFormSubmit"]:active,
-    a[data-testid="stBaseLinkButton-secondary"]:active {
+    button[kind="secondary"]:active, [data-testid="stBaseButton-secondary"]:active {
         transform: scale(0.97) !important;
     }
-    button[kind="secondary"] *,
-    button[kind="secondaryFormSubmit"] *,
-    [data-testid="stBaseButton-secondary"] *,
-    [data-testid="stBaseButton-secondaryFormSubmit"] *,
-    a[data-testid="stBaseLinkButton-secondary"] * {
-        color: var(--text-primary) !important;
+    button[kind="secondary"] *, [data-testid="stBaseButton-secondary"] *, a[data-testid="stBaseLinkButton-secondary"] * {
+        color: #F8FAFC !important;
     }
 
-    /* Stat Cards: equal height, numbers only, tabular-nums, no hover bounce */
-    .stat-row {
-        display: grid;
-        grid-template-columns: repeat(4, 1fr);
-        gap: 16px;
-        margin-bottom: 24px;
+    /* Карточка входа */
+    .login-box {
+        background: linear-gradient(180deg, #111726 0%, #0C101B 100%);
+        border: 1px solid var(--border-subtle);
+        border-top: 1px solid var(--border-accent);
+        border-radius: 16px;
+        padding: 28px;
+        margin-bottom: 18px;
     }
-    @media (max-width: 960px) {
-        .stat-row { grid-template-columns: repeat(2, 1fr); }
-    }
-    .stat-card {
-        background-color: var(--bg-card);
-        border: 1px solid var(--hairline);
-        border-radius: 12px;
-        padding: 20px;
-        display: flex;
-        flex-direction: column;
-        justify-content: space-between;
-        min-height: 112px;
-    }
-    .stat-label {
-        font-size: 13px;
-        font-weight: 400;
-        color: var(--text-secondary) !important;
-        margin-bottom: 12px;
-    }
-    .stat-value {
-        font-family: 'Inter', sans-serif;
-        font-variant-numeric: tabular-nums;
-        font-size: 28px;
-        font-weight: 600;
-        letter-spacing: -0.02em;
-        line-height: 1.1;
-        color: var(--text-primary) !important;
-    }
-    .stat-delta {
-        font-family: 'JetBrains Mono', monospace;
-        font-size: 12px;
-        color: var(--text-muted) !important;
-        margin-top: 8px;
-    }
-
-    /* Panels & Ranked List */
-    .panel-box {
-        background-color: var(--bg-card);
-        border: 1px solid var(--hairline);
-        border-radius: 12px;
-        padding: 20px;
-        height: 100%;
-    }
-    .panel-title {
-        font-size: 15px;
-        font-weight: 500;
-        color: var(--text-primary) !important;
-        margin: 0 0 4px 0;
-    }
-    .panel-caption {
-        font-size: 13px;
-        color: var(--text-muted) !important;
-        margin: 0 0 16px 0;
-    }
-
-    .dept-row {
-        padding: 10px 0;
-        border-bottom: 1px solid var(--hairline);
-    }
-    .dept-row:last-child {
-        border-bottom: none;
-        padding-bottom: 0;
-    }
-    .dept-meta {
-        display: flex;
-        justify-content: space-between;
-        align-items: baseline;
-        margin-bottom: 6px;
-        gap: 12px;
-    }
-    .dept-name {
-        font-size: 13px;
-        color: var(--text-primary) !important;
-    }
-    .dept-count {
-        font-family: 'JetBrains Mono', monospace;
-        font-variant-numeric: tabular-nums;
-        font-size: 12px;
-        color: var(--text-secondary) !important;
-        flex-shrink: 0;
-    }
-    .dept-track {
-        width: 100%;
-        height: 4px;
-        background-color: var(--bg-raised);
-        border-radius: 2px;
-        overflow: hidden;
-    }
-    .dept-fill {
-        height: 100%;
-        background-color: var(--text-secondary);
-        border-radius: 2px;
-    }
-    .dept-fill-lead {
-        background-color: var(--accent);
-    }
-
-    /* Source Strip */
-    .source-strip {
+    .brand-row {
         display: flex;
         align-items: center;
-        height: 36px;
-        padding: 0 12px;
-        background-color: var(--bg-card);
-        border: 1px solid var(--hairline);
-        border-radius: 8px;
+        gap: 12px;
+        margin-bottom: 14px;
+    }
+    .brand-title {
+        font-size: 18px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        color: #F8FAFC;
+    }
+    .brand-title span { color: #38BDF8; }
+    .brand-badge {
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 11px;
+        color: #38BDF8;
+        background: rgba(56, 189, 248, 0.1);
+        border: 1px solid rgba(56, 189, 248, 0.25);
+        padding: 2px 8px;
+        border-radius: 999px;
+    }
+    .login-h1 { font-size: 22px; font-weight: 600; letter-spacing: -0.02em; color: #F8FAFC; margin: 0 0 6px 0; }
+    .login-sub { font-size: 13.5px; color: #94A3B8; line-height: 1.5; margin: 0; }
+
+    /* Шапка и баннер ЧП */
+    .hero-bar {
+        background: linear-gradient(90deg, #111726 0%, #0E1422 100%);
+        border: 1px solid var(--border-subtle);
+        border-left: 3px solid var(--cyan);
+        border-radius: 14px;
+        padding: 18px 22px;
+        margin-bottom: 16px;
+    }
+    .hero-kicker { font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: #38BDF8; margin-bottom: 4px; }
+    .hero-title { font-size: 22px; font-weight: 700; letter-spacing: -0.02em; color: #F8FAFC; margin: 0; }
+    .hero-desc { font-size: 13px; color: #94A3B8; margin: 4px 0 0 0; }
+
+    .emergency-banner {
+        background: linear-gradient(90deg, rgba(239, 68, 68, 0.18) 0%, rgba(127, 29, 29, 0.14) 100%);
+        border: 1px solid rgba(239, 68, 68, 0.45);
+        border-left: 4px solid #EF4444;
+        border-radius: 12px;
+        padding: 14px 18px;
+        margin-bottom: 18px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 10px;
+    }
+    .em-title { font-size: 14px; font-weight: 700; color: #FCA5A5; }
+    .em-body { font-size: 13px; color: #FEE2E2; margin-top: 2px; }
+    .em-sla {
         font-family: 'JetBrains Mono', monospace;
         font-size: 12px;
-        color: var(--text-secondary) !important;
+        font-weight: 600;
+        color: #FFFFFF;
+        background: #DC2626;
+        padding: 4px 10px;
+        border-radius: 8px;
     }
 
-    /* Data Table */
+    /* KPI */
+    .kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 14px;
+        margin-bottom: 20px;
+    }
+    @media (max-width: 960px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
+    .kpi-card {
+        background: var(--bg-card);
+        border: 1px solid var(--border-subtle);
+        border-radius: 14px;
+        padding: 18px 20px;
+        transition: border-color 180ms var(--ease);
+    }
+    .kpi-card:hover { border-color: var(--border-accent); }
+    .kpi-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+    .kpi-label { font-size: 13px; color: #94A3B8; font-weight: 500; }
+    .kpi-tag { font-family: 'JetBrains Mono', monospace; font-size: 11px; padding: 2px 8px; border-radius: 999px; }
+    .tag-cyan { background: rgba(56, 189, 248, 0.12); color: #38BDF8; border: 1px solid rgba(56, 189, 248, 0.25); }
+    .tag-red { background: rgba(239, 68, 68, 0.14); color: #FCA5A5; border: 1px solid rgba(239, 68, 68, 0.35); }
+    .tag-green { background: rgba(16, 185, 129, 0.12); color: #6EE7B7; border: 1px solid rgba(16, 185, 129, 0.25); }
+    .kpi-num { font-variant-numeric: tabular-nums; font-size: 30px; font-weight: 700; letter-spacing: -0.03em; color: #F8FAFC; line-height: 1.1; }
+    .kpi-sub { font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: #64748B; margin-top: 8px; }
+
+    /* Карточка предпросмотра служебки */
+    .memo-preview {
+        background: #0B0F1A;
+        border: 1px solid var(--border-subtle);
+        border-radius: 12px;
+        padding: 20px;
+        font-family: 'Inter', sans-serif;
+        font-size: 13px;
+        color: #CBD5E1;
+        line-height: 1.55;
+    }
+
+    /* Tabs */
+    [data-baseweb="tab-list"] {
+        gap: 8px;
+        background-color: var(--bg-surface);
+        padding: 6px;
+        border-radius: 12px;
+        border: 1px solid var(--border-subtle);
+        margin-bottom: 16px;
+    }
+    button[data-baseweb="tab"] {
+        border-radius: 8px !important;
+        padding: 8px 16px !important;
+        color: #94A3B8 !important;
+        font-weight: 500 !important;
+        font-size: 13.5px !important;
+    }
+    button[data-baseweb="tab"][aria-selected="true"] {
+        background-color: #182034 !important;
+        color: #38BDF8 !important;
+    }
+    [data-baseweb="tab-highlight"] { display: none !important; }
+
     div[data-testid="stDataFrame"] {
-        border: 1px solid var(--hairline);
+        border: 1px solid var(--border-subtle);
         border-radius: 12px;
         overflow: hidden;
     }
 </style>
 """, unsafe_allow_html=True)
 
-# --- Плоский геометрический логотип LoneTensor (1.5px stroke, без градиентов и свечения) ---
-LONETENSOR_MARK = """
-<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#ededed" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;">
-    <polygon points="12 2 20 7 20 17 12 22 4 17 4 7 12 2"/>
-    <line x1="12" y1="22" x2="12" y2="12"/>
-    <polyline points="20 7 12 12 4 7"/>
+WOLF_SVG = """
+<svg width="32" height="32" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" style="flex-shrink:0;">
+  <defs>
+    <linearGradient id="ltGrad" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+  </defs>
+  <polygon points="14,10 24,22 40,22 50,10 54,32 44,50 32,56 20,50 10,32" stroke="url(#ltGrad)" stroke-width="2.5" fill="rgba(56,189,248,0.08)"/>
+  <polyline points="24,22 32,34 40,22" stroke="url(#ltGrad)" stroke-width="2" fill="none"/>
+  <polyline points="10,32 24,36 32,56 40,36 54,32" stroke="url(#ltGrad)" stroke-width="1.8" fill="none"/>
+  <circle cx="24" cy="30" r="2.2" fill="#38BDF8"/>
+  <circle cx="40" cy="30" r="2.2" fill="#818CF8"/>
 </svg>
 """
 
@@ -565,48 +718,55 @@ USERS = {
 if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
     st.session_state.user_role = ""
+if "show_inline_uploader" not in st.session_state:
+    st.session_state.show_inline_uploader = False
+if "cluster_statuses" not in st.session_state:
+    st.session_state.cluster_statuses = {}
 
 def render_login():
-    _, col, _ = st.columns([1.2, 1.0, 1.2])
+    _, col, _ = st.columns([1.15, 1.0, 1.15])
     with col:
-        st.markdown("<div style='height: 64px;'></div>", unsafe_allow_html=True)
+        st.markdown("<div style='height: 48px;'></div>", unsafe_allow_html=True)
         st.markdown(f"""
-        <div class="auth-card">
-            <div class="auth-header">
-                {LONETENSOR_MARK}
-                <span class="auth-org">UniPulse × LoneTensor · ЧГУ им. А.А. Кадырова</span>
+        <div class="login-box">
+            <div class="brand-row">
+                {WOLF_SVG}
+                <div>
+                    <div class="brand-title">Lone<span>Tensor</span> · UniPulse</div>
+                    <div style="font-size: 12px; color: #94A3B8;">ЧГУ им. А.А. Кадырова</div>
+                </div>
+                <span class="brand-badge" style="margin-left:auto;">LIVE v3.0</span>
             </div>
-            <h1 class="auth-title">Вход в диспетчерский контур</h1>
-            <p class="auth-desc">
-                Анализ обращений, автоматическое маскирование персональных данных по 152-ФЗ и маршрутизация по службам университета.
+            <h1 class="login-h1">Вход в систему мониторинга</h1>
+            <p class="login-sub">
+                Живой приём обращений из ВК, детектор ЧП, маскирование ПДн по 152-ФЗ и автогенерация служебных записок.
             </p>
         </div>
         """, unsafe_allow_html=True)
 
-        with st.form("login_form", border=False):
-            login = st.text_input("Логин оператора", placeholder="admin")
-            password = st.text_input("Пароль", type="password", placeholder="Введите пароль")
-            st.markdown("<div style='height: 8px;'></div>", unsafe_allow_html=True)
-            c1, c2 = st.columns(2)
-            submit = c1.form_submit_button("Войти", use_container_width=True, type="primary")
-            demo = c2.form_submit_button("Демо-доступ", use_container_width=True)
+        login = st.text_input("Идентификатор оператора", placeholder="admin", key="login_user")
+        password = st.text_input("Ключ доступа", type="password", placeholder="Введите пароль или нажмите «Демо-доступ»", key="login_pass")
+        st.markdown("<div style='height: 8px;'></div>", unsafe_allow_html=True)
 
-            if submit:
+        c1, c2 = st.columns(2)
+        with c1:
+            if st.button("Войти", use_container_width=True, type="primary", key="btn_login"):
                 if login.strip() in USERS and USERS[login.strip()] == password.strip():
                     st.session_state.authenticated = True
                     st.session_state.user_role = login.strip()
                     st.rerun()
                 else:
-                    st.error("Неверный логин или пароль. Используйте admin / lonetensor2026 или откройте демо-доступ")
-            if demo:
+                    st.error("Неверный логин или пароль. Введите admin / lonetensor2026 или нажмите «Демо-доступ».")
+        with c2:
+            if st.button("Демо-доступ", use_container_width=True, key="btn_demo"):
                 st.session_state.authenticated = True
                 st.session_state.user_role = "demo"
                 st.rerun()
 
         st.markdown(
-            "<div style='margin-top: 16px; font-size: 13px; color: #85858b; text-align: center;'>"
-            "Линия поддержки ВКонтакте: <a href='https://vk.com/im?sel=-244147010' target='_blank' "
-            "style='color: #a1a1a6; text-decoration: underline;'>LoneTensor_support</a></div>",
+            "<div style='margin-top: 18px; font-size: 13px; color: #94A3B8; text-align: center;'>"
+            "Живой бот поддержки ВКонтакте: <a href='https://vk.com/im?sel=-244147010' target='_blank' "
+            "style='color: #38BDF8; text-decoration: none; font-weight: 500;'>LoneTensor_support →</a></div>",
             unsafe_allow_html=True,
         )
 
@@ -614,331 +774,7 @@ if not st.session_state.authenticated:
     render_login()
     st.stop()
 
-# --- Утилиты обработки данных ---
-def sanitize_pii(text: str) -> str:
-    if not isinstance(text, str):
-        return ""
-    text = re.sub(r"(\+7|8)[\s\-]?\(?\d{3}\)?[\s\-]?\d{3}[\s\-]?\d{2}[\s\-]?\d{2}", "[ТЕЛЕФОН]", text)
-    text = re.sub(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+", "[EMAIL]", text)
-    text = re.sub(r"\b[А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+\b", "[ФИО]", text)
-    return text.strip()
-
+# --- Данные и анализ ---
 def get_demo_data() -> pd.DataFrame:
     samples = [
-        ("2026-12-01", "Корпус Г", "В аудитории Г-304 не работает проектор и нет кабеля HDMI, срывается лекция. Тел: +7 927 111-22-33"),
-        ("2026-12-01", "Корпус Г", "Снова сломан проектор в Г-304, экран мигает и выключается каждые 5 минут."),
-        ("2026-12-02", "Общежитие №3", "В общежитии 3 на 4 этаже второй день нет горячей воды, из крана идёт ржавая."),
-        ("2026-12-02", "Общежитие №3", "Когда включат горячую воду в 3 общежитии? Невозможно помыться, батареи еле тёплые."),
-        ("2026-12-03", "Корпус А", "Не ловит университетский Wi-Fi EduNet в главном корпусе на 2 этаже, постоянно выкидывает."),
-        ("2026-12-03", "Корпус А", "Очень слабый интернет и обрывы Wi-Fi в корпусе А возле библиотеки, невозможно открыть портал."),
-        ("2026-12-04", "Деканат ИВТ", "Не могу заказать справку об обучении в личном кабинете, выдаёт ошибку 500. Иванов Иван Иванович"),
-        ("2026-12-04", "Деканат ИВТ", "Личный кабинет студента зависает при подаче заявления на матпомощь, ошибка сервера."),
-        ("2026-12-05", "Корпус И", "В столовой корпуса И огромные очереди на кассе, терминал оплаты картой зависает."),
-        ("2026-12-06", "Корпус Г", "В Г-210 дует из окна и не закрывается рама, в аудитории очень холодно."),
-        ("2026-12-07", "Общежитие №3", "Пропало отопление в правом крыле общежития №3 и до сих пор перебои с горячей водой."),
-        ("2026-12-08", "Корпус А", "Wi-Fi в корпусе А опять не подключается, авторизация не проходит."),
-    ]
-    return pd.DataFrame(samples, columns=["Дата", "Локация", "Обращение"])
-
-def load_any_file(uploaded_file) -> pd.DataFrame:
-    name = uploaded_file.name.lower()
-    raw = uploaded_file.read()
-    if name.endswith(".xlsx") or name.endswith(".xls"):
-        return pd.read_excel(io.BytesIO(raw))
-    detected = chardet.detect(raw)
-    enc = detected.get("encoding") or "utf-8"
-    try:
-        text = raw.decode(enc)
-    except Exception:
-        text = raw.decode("cp1251", errors="replace")
-
-    if name.endswith(".txt"):
-        lines = [line.strip() for line in text.splitlines() if line.strip()]
-        return pd.DataFrame({"Обращение": lines})
-
-    first_lines = "\n".join(text.splitlines()[:5])
-    sep = ";" if first_lines.count(";") >= first_lines.count(",") else ","
-    if first_lines.count("\t") > max(first_lines.count(";"), first_lines.count(",")):
-        sep = "\t"
-    return pd.read_csv(io.StringIO(text), sep=sep, on_bad_lines="skip")
-
-def detect_text_column(df: pd.DataFrame) -> str:
-    cols = list(df.columns)
-    priority_keywords = ["обращ", "текст", "жалоб", "сообщ", "описан", "проблем", "text", "message", "comment", "body"]
-    for kw in priority_keywords:
-        for c in cols:
-            if kw in str(c).lower():
-                return c
-
-    ignore_keywords = ["дат", "date", "time", "врем", "id", "номер", "код"]
-    candidates = [c for c in cols if not any(ik in str(c).lower() for ik in ignore_keywords)]
-    if not candidates:
-        candidates = cols
-
-    return max(candidates, key=lambda c: df[c].dropna().astype(str).str.len().mean() if len(df[c].dropna()) else 0)
-
-def route_department(text: str) -> str:
-    t = text.lower()
-    if any(w in t for w in ["wi-fi", "вайфай", "интернет", "портал", "кабинет", "ошибка", "проектор", "компьютер"]):
-        return "Управление цифровизации и ИТ"
-    if any(w in t for w in ["вода", "отоплен", "холод", "окн", "общежити", "батаре", "крыш", "ремонт"]):
-        return "Административно-хозяйственная часть"
-    if any(w in t for w in ["справк", "деканат", "стипенд", "расписан", "зачет", "экзамен"]):
-        return "Учебное управление / Деканат"
-    if any(w in t for w in ["столов", "буфет", "очеред", "еда"]):
-        return "Комбинат студенческого питания"
-    return "Единый диспетчерский центр"
-
-def analyze_incidents(df: pd.DataFrame, text_col: str, n_clusters: int) -> pd.DataFrame:
-    work = df.copy()
-    work["Обращение (обезличено)"] = work[text_col].astype(str).apply(sanitize_pii)
-    work = work[work["Обращение (обезличено)"].str.len() > 2].reset_index(drop=True)
-
-    texts = work["Обращение (обезличено)"].tolist()
-    if len(texts) < 2:
-        work["Кластер"] = "К-01 · Единичный сигнал"
-        work["Служба"] = work["Обращение (обезличено)"].apply(route_department)
-        work["Приоритет"] = "Штатный"
-        return work
-
-    k = min(n_clusters, len(texts))
-    vec = TfidfVectorizer(ngram_range=(1, 2), max_features=1500)
-    X = vec.fit_transform(texts).toarray()
-
-    if k > 1:
-        model = AgglomerativeClustering(n_clusters=k, metric="euclidean", linkage="ward")
-        labels = model.fit_predict(X)
-    else:
-        labels = np.zeros(len(texts), dtype=int)
-
-    work["cluster_id"] = labels
-    feature_names = np.array(vec.get_feature_names_out())
-
-    cluster_titles = {}
-    for cid in sorted(work["cluster_id"].unique()):
-        idx = work.index[work["cluster_id"] == cid].tolist()
-        mean_tfidf = X[idx].mean(axis=0)
-        top_words = [w for w in feature_names[np.argsort(mean_tfidf)[::-1][:3]] if len(w) > 2]
-        label_str = ", ".join(top_words).capitalize() if top_words else f"Группа {cid + 1}"
-        cluster_titles[cid] = f"К-{cid + 1:02d} · {label_str}"
-
-    work["Кластер"] = work["cluster_id"].map(cluster_titles)
-    work["Служба"] = work["Обращение (обезличено)"].apply(route_department)
-
-    counts = work["cluster_id"].value_counts().to_dict()
-    work["Приоритет"] = work["cluster_id"].map(
-        lambda c: "Высокий" if counts[c] >= 3 else ("Повышенный" if counts[c] == 2 else "Штатный")
-    )
-    return work.drop(columns=["cluster_id"])
-
-# --- Сайдбар ---
-with st.sidebar:
-    st.markdown(f"""
-    <div class="sb-brand">
-        {LONETENSOR_MARK}
-        <span class="sb-brand-name">UniPulse</span>
-    </div>
-    <div class="sb-meta">LoneTensor · {st.session_state.user_role}</div>
-    """, unsafe_allow_html=True)
-
-    st.markdown('<div class="sb-section-label">Источник данных</div>', unsafe_allow_html=True)
-    uploaded = st.file_uploader(
-        "CSV, Excel или TXT",
-        type=["csv", "xlsx", "xls", "txt"],
-        label_visibility="collapsed",
-    )
-
-    st.markdown('<div class="sb-section-label">Количество кластеров</div>', unsafe_allow_html=True)
-    n_clusters = st.slider("Количество кластеров", min_value=2, max_value=12, value=5, label_visibility="collapsed")
-
-    st.markdown('<div class="sb-divider"></div>', unsafe_allow_html=True)
-    st.markdown('<div class="sb-section-label" style="margin-top:0;">Канал поддержки</div>', unsafe_allow_html=True)
-
-    dot_color = "#4cc38a" if vk_bot_active else "#e5484d"
-    status_label = "VK Bot: Online (24/7)" if vk_bot_active else "VK Bot: нет токена"
-    st.markdown(f"""
-    <div class="sb-status">
-        <span class="status-dot" style="background-color:{dot_color};"></span>
-        <span>{status_label}</span>
-    </div>
-    """, unsafe_allow_html=True)
-
-    st.link_button("Открыть чат поддержки", "https://vk.com/im?sel=-244147010", use_container_width=True)
-    st.markdown("<div style='height: 8px;'></div>", unsafe_allow_html=True)
-    if st.button("Выйти", use_container_width=True):
-        st.session_state.authenticated = False
-        st.rerun()
-
-# --- Заголовок экрана ---
-st.markdown("""
-<div class="page-header">
-    <div>
-        <div class="page-context">ЧГУ им. А.А. Кадырова · Диспетчерский контур</div>
-        <h1 class="page-title">Мониторинг системных инцидентов</h1>
-        <p class="page-subtitle">Обезличивание персональных данных по 152-ФЗ, семантическая кластеризация и распределение обращений по службам</p>
-    </div>
-</div>
-""", unsafe_allow_html=True)
-
-# --- Загрузка данных ---
-if uploaded is not None:
-    try:
-        raw_df = load_any_file(uploaded)
-        data_badge = f"Файл: {uploaded.name} · {len(raw_df)} записей"
-    except Exception as e:
-        st.error(f"Ошибка чтения файла: {e}. Загружен контрольный набор")
-        raw_df = get_demo_data()
-        data_badge = "Контрольный набор · 12 записей"
-else:
-    raw_df = get_demo_data()
-    data_badge = "Контрольный набор ЧГУ им. А.А. Кадырова · 12 записей"
-
-ctrl_left, ctrl_right = st.columns([2.4, 1])
-with ctrl_left:
-    st.markdown(f'<div class="source-strip">{data_badge}</div>', unsafe_allow_html=True)
-
-text_col = detect_text_column(raw_df)
-if len(raw_df.columns) > 1:
-    with ctrl_right:
-        text_col = st.selectbox(
-            "Поле текста",
-            raw_df.columns,
-            index=list(raw_df.columns).index(text_col),
-            label_visibility="collapsed",
-        )
-
-st.markdown("<div style='height: 16px;'></div>", unsafe_allow_html=True)
-result_df = analyze_incidents(raw_df, text_col, n_clusters)
-
-# --- Компактные карточки статистики (4 в ряд, одинаковая высота, только числа и сравнение) ---
-total_cnt = len(result_df)
-clusters_cnt = result_df["Кластер"].nunique()
-high_cnt = int((result_df["Приоритет"] == "Высокий").sum())
-pii_cnt = int(result_df["Обращение (обезличено)"].str.contains(r"\[ТЕЛЕФОН\]|\[EMAIL\]|\[ФИО\]").sum())
-pii_pct = int(round((pii_cnt / total_cnt) * 100)) if total_cnt > 0 else 0
-
-high_delta = f"{high_cnt} из {total_cnt} в очагах ≥ 3" if high_cnt > 0 else "0 очагов ≥ 3 сигналов"
-
-st.markdown(f"""
-<div class="stat-row">
-    <div class="stat-card">
-        <div class="stat-label">Обработано обращений</div>
-        <div class="stat-value">{total_cnt}</div>
-        <div class="stat-delta">100% прошли парсинг</div>
-    </div>
-    <div class="stat-card">
-        <div class="stat-label">Выявлено кластеров</div>
-        <div class="stat-value">{clusters_cnt}</div>
-        <div class="stat-delta">порог k = {n_clusters}</div>
-    </div>
-    <div class="stat-card">
-        <div class="stat-label">Системные инциденты</div>
-        <div class="stat-value">{high_cnt}</div>
-        <div class="stat-delta">{high_delta}</div>
-    </div>
-    <div class="stat-card">
-        <div class="stat-label">Обезличено ПДн (152-ФЗ)</div>
-        <div class="stat-value">{pii_cnt}</div>
-        <div class="stat-delta">{pii_pct}% от общего потока</div>
-    </div>
-</div>
-""", unsafe_allow_html=True)
-
-# --- Основной блок аналитики: 2/3 главный график + 1/3 ранжированный список ---
-col_chart, col_list = st.columns([2, 1])
-
-with col_chart:
-    cluster_counts = result_df["Кластер"].value_counts().reset_index()
-    cluster_counts.columns = ["Кластер", "Количество"]
-    cluster_counts = cluster_counts.sort_values("Количество", ascending=True)
-
-    max_val = cluster_counts["Количество"].max() if len(cluster_counts) > 0 else 0
-    bar_colors = [
-        "#3b82f6" if v == max_val else "#323236"
-        for v in cluster_counts["Количество"]
-    ]
-
-    fig = go.Figure(
-        go.Bar(
-            x=cluster_counts["Количество"],
-            y=cluster_counts["Кластер"],
-            orientation="h",
-            marker=dict(color=bar_colors, line=dict(width=0)),
-            hovertemplate="%{y}: %{x} обращений<extra></extra>",
-        )
-    )
-    fig.update_layout(
-        title=dict(
-            text="Концентрация обращений по кластерам",
-            font=dict(family="Inter, sans-serif", size=15, color="#ededed"),
-            x=0,
-            xanchor="left",
-        ),
-        paper_bgcolor="#19191b",
-        plot_bgcolor="#19191b",
-        font=dict(family="JetBrains Mono, monospace", color="#a1a1a6", size=12),
-        margin=dict(l=16, r=20, t=48, b=16),
-        height=320,
-        bargap=0.32,
-        xaxis=dict(
-            showgrid=True,
-            gridcolor="rgba(237, 237, 237, 0.06)",
-            zeroline=False,
-            dtick=1,
-            tickfont=dict(color="#85858b", size=11),
-        ),
-        yaxis=dict(
-            showgrid=False,
-            tickfont=dict(family="Inter, sans-serif", color="#ededed", size=12),
-        ),
-    )
-    st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
-
-with col_list:
-    dept_counts = result_df["Служба"].value_counts().reset_index()
-    dept_counts.columns = ["Служба", "Количество"]
-    top_dept_val = dept_counts["Количество"].max() if len(dept_counts) > 0 else 1
-
-    rows_html = []
-    for idx, row in dept_counts.iterrows():
-        pct = int(round((row["Количество"] / total_cnt) * 100)) if total_cnt > 0 else 0
-        bar_w = int(round((row["Количество"] / top_dept_val) * 100))
-        fill_cls = "dept-fill dept-fill-lead" if idx == 0 else "dept-fill"
-        rows_html.append(f"""
-        <div class="dept-row">
-            <div class="dept-meta">
-                <span class="dept-name">{row['Служба']}</span>
-                <span class="dept-count">{row['Количество']} · {pct}%</span>
-            </div>
-            <div class="dept-track">
-                <div class="{fill_cls}" style="width: {bar_w}%;"></div>
-            </div>
-        </div>
-        """)
-
-    st.markdown(f"""
-    <div class="panel-box">
-        <div class="panel-title">Маршрутизация по службам</div>
-        <div class="panel-caption">Распределение нагрузки по подразделениям</div>
-        {''.join(rows_html)}
-    </div>
-    """, unsafe_allow_html=True)
-
-# --- Реестр сигналов ---
-st.markdown("<div style='height: 24px;'></div>", unsafe_allow_html=True)
-hdr_l, hdr_r = st.columns([3, 1])
-with hdr_l:
-    st.markdown('<div class="panel-title">Реестр обработанных обращений</div>', unsafe_allow_html=True)
-    st.markdown('<div class="panel-caption">Персональные данные маскированы перед выгрузкой</div>', unsafe_allow_html=True)
-with hdr_r:
-    csv_export = result_df.to_csv(index=False).encode("utf-8-sig")
-    st.download_button(
-        label="Экспорт CSV",
-        data=csv_export,
-        file_name="unipulse_chgu_report.csv",
-        mime="text/csv",
-        type="primary",
-        use_container_width=True,
-    )
-
-st.dataframe(result_df, use_container_width=True, height=340, hide_index=True)
+        ("2026-12-01", "Корпус Г", "В аудитории Г-3
